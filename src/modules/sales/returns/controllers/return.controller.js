@@ -56,6 +56,8 @@ export const getAllCustomerReturns = asyncHandler(async (req, res) => {
 
   const page = parseInt(req.query.page) || 1;
   const limit = parseInt(req.query.limit) || 20;
+  const sortBy = req.query.sortBy || "createdAt";
+  const sortOrder = req.query.sortOrder || "desc";
 
   const filters = {
     branchId,
@@ -72,7 +74,7 @@ export const getAllCustomerReturns = asyncHandler(async (req, res) => {
     req.companyId,
     req.workspaceId,
     filters,
-    { page, limit }
+    { page, limit, sortBy, sortOrder }
   );
 
   return res

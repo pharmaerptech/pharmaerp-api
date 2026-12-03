@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import PurchaseReturn from "../models/purchaseReturn.model.js";
+import CreditNote from "../../../sales/credit-notes/models/creditNote.model.js";
 import "../../../parties/suppliers/models/supplier.model.js";
 import "../../../organization/branches/models/branch.model.js";
 
@@ -140,87 +141,161 @@ const updatePurchaseReturn = async (
 };
 
 /**
- * Generate sequential return number (e.g. PR-2026-0001)
+ * Generate sequential return number (e.g. PR-BR01-2026-0001)
  */
 const generateNextReturnNo = async (companyId, workspaceId, branchCode = "BR01") => {
+  const wId = workspaceId?._id || workspaceId;
   const year = new Date().getFullYear();
-  const prefix = `PR-${branchCode}-${year}-`;
+  const cleanBranch = String(branchCode || "BR01").trim();
+  const prefix = `PR-${cleanBranch}-${year}-`;
+  const workspaceObjectId = new mongoose.Types.ObjectId(wId);
 
-  const latest = await PurchaseReturn.findOne({
-    workspaceId: new mongoose.Types.ObjectId(workspaceId),
-    companyId: new mongoose.Types.ObjectId(companyId),
+  const prDocs = await PurchaseReturn.find({
+    workspaceId: workspaceObjectId,
     returnNo: { $regex: `^${prefix}` },
   })
-    .sort({ returnNo: -1 })
     .select("returnNo")
     .lean();
 
-  let nextSequence = 1;
-  if (latest && latest.returnNo) {
-    const parts = latest.returnNo.split("-");
-    const lastSeq = parseInt(parts[parts.length - 1], 10);
-    if (!isNaN(lastSeq)) {
-      nextSequence = lastSeq + 1;
+  let maxSequence = 0;
+  for (const doc of prDocs || []) {
+    if (doc?.returnNo) {
+      const parts = doc.returnNo.split("-");
+      const lastSeq = parseInt(parts[parts.length - 1], 10);
+      if (!isNaN(lastSeq) && lastSeq > maxSequence) {
+        maxSequence = lastSeq;
+      }
     }
   }
 
-  return `${prefix}${String(nextSequence).padStart(4, "0")}`;
+  let candidateSeq = maxSequence + 1;
+  let finalNo = `${prefix}${String(candidateSeq).padStart(4, "0")}`;
+
+  while (await PurchaseReturn.exists({ workspaceId: workspaceObjectId, returnNo: finalNo })) {
+    candidateSeq += 1;
+    finalNo = `${prefix}${String(candidateSeq).padStart(4, "0")}`;
+  }
+
+  return finalNo;
 };
 
 /**
- * Generate sequential debit note number (e.g. DN-2026-0001)
+ * Generate sequential debit note number (e.g. DN-BR01-2026-0001)
  */
 const generateNextDebitNoteNo = async (companyId, workspaceId, branchCode = "BR01") => {
+  const wId = workspaceId?._id || workspaceId;
   const year = new Date().getFullYear();
-  const prefix = `DN-${branchCode}-${year}-`;
+  const cleanBranch = String(branchCode || "BR01").trim();
+  const prefix = `DN-${cleanBranch}-${year}-`;
+  const workspaceObjectId = new mongoose.Types.ObjectId(wId);
 
-  const latest = await PurchaseReturn.findOne({
-    workspaceId: new mongoose.Types.ObjectId(workspaceId),
-    companyId: new mongoose.Types.ObjectId(companyId),
+  const dnDocs = await PurchaseReturn.find({
+    workspaceId: workspaceObjectId,
     debitNoteNo: { $regex: `^${prefix}` },
   })
-    .sort({ debitNoteNo: -1 })
     .select("debitNoteNo")
     .lean();
 
-  let nextSequence = 1;
-  if (latest && latest.debitNoteNo) {
-    const parts = latest.debitNoteNo.split("-");
-    const lastSeq = parseInt(parts[parts.length - 1], 10);
-    if (!isNaN(lastSeq)) {
-      nextSequence = lastSeq + 1;
+  let maxSequence = 0;
+  for (const doc of dnDocs || []) {
+    if (doc?.debitNoteNo) {
+      const parts = doc.debitNoteNo.split("-");
+      const lastSeq = parseInt(parts[parts.length - 1], 10);
+      if (!isNaN(lastSeq) && lastSeq > maxSequence) {
+        maxSequence = lastSeq;
+      }
     }
   }
 
-  return `${prefix}${String(nextSequence).padStart(4, "0")}`;
+  let candidateSeq = maxSequence + 1;
+  let finalNo = `${prefix}${String(candidateSeq).padStart(4, "0")}`;
+
+  while (await PurchaseReturn.exists({ workspaceId: workspaceObjectId, debitNoteNo: finalNo })) {
+    candidateSeq += 1;
+    finalNo = `${prefix}${String(candidateSeq).padStart(4, "0")}`;
+  }
+
+  return finalNo;
 };
 
 /**
- * Generate sequential credit note number for inter-branch returns (e.g. CN-BR01-2026-0001)
+ * Generate sequential credit note number for returns (e.g. CN-BR01-2026-0001)
+ * Scans both CreditNote and PurchaseReturn collections across workspace to guarantee uniqueness and prevent E11000 duplicate key collisions.
  */
 const generateNextCreditNoteNo = async (companyId, workspaceId, branchCode = "BR01") => {
+  const wId = workspaceId?._id || workspaceId;
   const year = new Date().getFullYear();
-  const prefix = `CN-${branchCode}-${year}-`;
+  const cleanBranch = String(branchCode || "BR01").trim();
+  const prefix = `CN-${cleanBranch}-${year}-`;
+  const escapedPrefix = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const prefixRegex = new RegExp(`^${escapedPrefix}`);
 
-  const latest = await PurchaseReturn.findOne({
-    workspaceId: new mongoose.Types.ObjectId(workspaceId),
-    companyId: new mongoose.Types.ObjectId(companyId),
-    creditNoteNo: { $regex: `^${prefix}` },
-  })
-    .sort({ creditNoteNo: -1 })
-    .select("creditNoteNo")
-    .lean();
+  const workspaceObjectId = new mongoose.Types.ObjectId(wId);
 
-  let nextSequence = 1;
-  if (latest && latest.creditNoteNo) {
-    const parts = latest.creditNoteNo.split("-");
+  // Retrieve candidate numbers from both PurchaseReturn and CreditNote collections
+  const [prDocs, cnDocs] = await Promise.all([
+    PurchaseReturn.find({
+      workspaceId: workspaceObjectId,
+      creditNoteNo: { $regex: prefixRegex },
+    })
+      .select("creditNoteNo")
+      .lean(),
+    CreditNote.find({
+      workspaceId: workspaceObjectId,
+      creditNoteNo: { $regex: prefixRegex },
+    })
+      .select("creditNoteNo")
+      .lean(),
+  ]);
+
+  const extractSeq = (docNo) => {
+    if (!docNo || typeof docNo !== "string") return 0;
+    const parts = docNo.split("-");
     const lastSeq = parseInt(parts[parts.length - 1], 10);
-    if (!isNaN(lastSeq)) {
-      nextSequence = lastSeq + 1;
-    }
+    return !isNaN(lastSeq) && lastSeq > 0 ? lastSeq : 0;
+  };
+
+  let maxSequence = 0;
+  for (const doc of prDocs || []) {
+    const seq = extractSeq(doc?.creditNoteNo);
+    if (seq > maxSequence) maxSequence = seq;
+  }
+  for (const doc of cnDocs || []) {
+    const seq = extractSeq(doc?.creditNoteNo);
+    if (seq > maxSequence) maxSequence = seq;
   }
 
-  return `${prefix}${String(nextSequence).padStart(4, "0")}`;
+  let candidateSeq = maxSequence + 1;
+  let finalNo = `${prefix}${String(candidateSeq).padStart(4, "0")}`;
+
+  // Collision loop to ensure generated sequence does not clash with any concurrent or existing record
+  let collision = await Promise.all([
+    CreditNote.exists({
+      workspaceId: workspaceObjectId,
+      creditNoteNo: finalNo,
+    }),
+    PurchaseReturn.exists({
+      workspaceId: workspaceObjectId,
+      creditNoteNo: finalNo,
+    }),
+  ]);
+
+  while (collision[0] || collision[1]) {
+    candidateSeq += 1;
+    finalNo = `${prefix}${String(candidateSeq).padStart(4, "0")}`;
+    collision = await Promise.all([
+      CreditNote.exists({
+        workspaceId: workspaceObjectId,
+        creditNoteNo: finalNo,
+      }),
+      PurchaseReturn.exists({
+        workspaceId: workspaceObjectId,
+        creditNoteNo: finalNo,
+      }),
+    ]);
+  }
+
+  return finalNo;
 };
 
 /**

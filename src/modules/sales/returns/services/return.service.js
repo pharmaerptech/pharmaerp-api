@@ -473,7 +473,7 @@ const recordCustomerReturn = async (
           { invoiceNo: { $regex: `^${finalReturnPrefix}` } },
         ],
       })
-        .sort({ date: -1, createdAt: -1 })
+        .sort({ createdAt: -1, date: -1 })
         .session(session);
 
       const lastRetNum = lastReturnDoc?.returnNo || lastReturnDoc?.invoiceNo;
@@ -772,11 +772,23 @@ const recordCustomerReturn = async (
     }
 
     // 6. Build and save Sales Return Document in dedicated collection
-    const customerGstinEarly = (customer?.gstNumber || customer?.gstin || returnData.customerGstin || "").trim().toUpperCase();
-    const customerHasValidGstEarly = customerGstinEarly.length >= 15 && /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(customerGstinEarly);
-    let resolvedReturnBillingMode = returnData.billingMode || "B2C";
-    if (String(resolvedReturnBillingMode).toUpperCase() === "B2B" && !customerHasValidGstEarly) {
-      resolvedReturnBillingMode = "B2C";
+    const isCustomerB2B =
+      Boolean(customer?.isB2B) ||
+      [
+        "b2b",
+        "wholesale",
+        "hospital",
+        "clinic",
+        "corporate",
+        "distributor",
+        "institution",
+      ].includes(String(customer?.customerType || "").toLowerCase());
+
+    let resolvedReturnBillingMode = "B2C";
+    if (returnData.billingMode) {
+      resolvedReturnBillingMode = String(returnData.billingMode).toUpperCase() === "B2B" ? "B2B" : returnData.billingMode;
+    } else if (isCustomerB2B) {
+      resolvedReturnBillingMode = "B2B";
     }
 
     const newReturnBill = {
@@ -1770,7 +1782,20 @@ const getAllCustomerReturns = async (companyId, workspaceId, filters = {}, pagin
 
   const query = { $and: andConditions };
 
-  const result = await salesReturnRepository.findSalesReturns(query, { page, limit, isSummary: true });
+  const sort = {};
+  if (pagination.sortBy) {
+    sort[pagination.sortBy] = pagination.sortOrder === "asc" ? 1 : -1;
+  } else {
+    sort.createdAt = -1;
+    sort.date = -1;
+  }
+
+  const result = await salesReturnRepository.findSalesReturns(query, {
+    page,
+    limit,
+    sort,
+    isSummary: true,
+  });
 
   // If no records found in dedicated sales_returns and first page, fallback to legacy SalesInvoice returns with matching query
   if (result.returns.length === 0 && page === 1) {
@@ -1884,7 +1909,7 @@ const getAllCustomerReturns = async (companyId, workspaceId, filters = {}, pagin
         )
         .populate("customerId", "name mobile phone customerCode gstNumber")
         .populate("doctorId", "name doctorCode specialty")
-        .sort({ date: -1, createdAt: -1 })
+        .sort({ createdAt: -1, date: -1 })
         .limit(limit)
         .lean(),
       SalesInvoice.countDocuments(legacyQuery),
@@ -1900,8 +1925,14 @@ const getAllCustomerReturns = async (companyId, workspaceId, filters = {}, pagin
               : null;
             if (itOrig) origNo = itOrig.originalInvoiceNo;
           }
+          const resolvedCreatedAt =
+            r.createdAt ||
+            (r._id && String(r._id).length === 24
+              ? new Date(parseInt(String(r._id).substring(0, 8), 16) * 1000)
+              : r.date);
           return {
             ...r,
+            createdAt: resolvedCreatedAt,
             returnNo: r.returnNo || r.invoiceNo,
             originalInvoiceNo: origNo || r.originalInvoiceNo || "—",
           };
@@ -1924,8 +1955,14 @@ const getAllCustomerReturns = async (companyId, workspaceId, filters = {}, pagin
         : null;
       if (itOrig) origNo = itOrig.originalInvoiceNo;
     }
+    const resolvedCreatedAt =
+      r.createdAt ||
+      (r._id && String(r._id).length === 24
+        ? new Date(parseInt(String(r._id).substring(0, 8), 16) * 1000)
+        : r.date);
     return {
       ...r,
+      createdAt: resolvedCreatedAt,
       originalInvoiceNo: origNo || r.originalInvoiceNo || "—",
     };
   });
@@ -2004,10 +2041,29 @@ const getAllCustomerReturns = async (companyId, workspaceId, filters = {}, pagin
     console.warn("[Sales Return] Inter-company sales return aggregation warning:", icErr?.message);
   }
 
+  const getDocCreationTime = (doc) => {
+    if (doc?.createdAt) {
+      const t = new Date(doc.createdAt).getTime();
+      if (!Number.isNaN(t) && t > 0) return t;
+    }
+    if (doc?._id) {
+      const idStr = String(doc._id);
+      if (idStr.length === 24) {
+        const t = parseInt(idStr.substring(0, 8), 16) * 1000;
+        if (!Number.isNaN(t) && t > 0) return t;
+      }
+    }
+    if (doc?.date) {
+      const t = new Date(doc.date).getTime();
+      if (!Number.isNaN(t) && t > 0) return t;
+    }
+    return 0;
+  };
+
   const combinedReturns = [...mappedReturns, ...interCompanySalesReturns];
   combinedReturns.sort((a, b) => {
-    const timeB = new Date(b.date || b.createdAt || 0).getTime();
-    const timeA = new Date(a.date || a.createdAt || 0).getTime();
+    const timeB = getDocCreationTime(b);
+    const timeA = getDocCreationTime(a);
     return timeB - timeA;
   });
 

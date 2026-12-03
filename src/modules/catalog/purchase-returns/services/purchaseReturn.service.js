@@ -986,22 +986,50 @@ export const syncCreditNoteDocument = async (returnDoc, creditNoteNoToSet) => {
   const branchId = returnDoc.branchId?._id || returnDoc.branchId || null;
   const supplierId = supp._id || returnDoc.supplierId?._id || returnDoc.supplierId || returnDoc.shippingDetails?.destinationSupplierId?._id || returnDoc.shippingDetails?.destinationSupplierId || null;
 
+  const workspaceObjectId = new mongoose.Types.ObjectId(workspaceId);
+
+  // Check if creditNoteNoToSet is already used by a DIFFERENT credit note
+  let safeCreditNoteNo = creditNoteNoToSet;
+  const conflict = await CreditNote.findOne({
+    workspaceId: workspaceObjectId,
+    creditNoteNo: safeCreditNoteNo,
+    sourceReturnId: { $ne: returnDoc._id },
+  }).select("_id").lean();
+
+  if (conflict) {
+    let branchCode = "BR01";
+    const originBranchId = returnDoc.branchId?._id || returnDoc.branchId;
+    if (originBranchId) {
+      const bDoc = await Branch.findById(originBranchId).select("branchCode").lean();
+      if (bDoc?.branchCode) branchCode = bDoc.branchCode;
+    }
+    safeCreditNoteNo = await purchaseReturnRepository.generateNextCreditNoteNo(
+      companyId,
+      workspaceId,
+      branchCode
+    );
+    // Update PurchaseReturn with the new non-conflicting creditNoteNo
+    await PurchaseReturn.updateOne(
+      { _id: returnDoc._id, workspaceId: workspaceObjectId },
+      { $set: { creditNoteNo: safeCreditNoteNo } }
+    );
+  }
+
   return CreditNote.findOneAndUpdate(
     {
-      workspaceId,
-      companyId,
+      workspaceId: workspaceObjectId,
       sourceReturnId: returnDoc._id,
       source: CREDIT_NOTE_SOURCE.PURCHASE_RETURN,
     },
     {
       $set: {
-        workspaceId,
-        companyId,
-        branchId,
-        creditNoteNo: creditNoteNoToSet,
+        workspaceId: workspaceObjectId,
+        companyId: companyId ? new mongoose.Types.ObjectId(companyId) : undefined,
+        branchId: branchId ? new mongoose.Types.ObjectId(branchId) : null,
+        creditNoteNo: safeCreditNoteNo,
         partyType: "SUPPLIER",
         customerId: null,
-        supplierId,
+        supplierId: supplierId ? new mongoose.Types.ObjectId(supplierId) : null,
         supplierName: supp.businessName || supp.name || "Supplier",
         supplierPhone: supp.mobile || supp.phone || null,
         supplierGst: supp.gstNumber || null,
@@ -1264,9 +1292,9 @@ const createPurchaseReturn = async (
   let debitNoteNo = "";
   let creditNoteNo = "";
 
-  if (payload.creditNoteNo || payload.customCreditNoteNo) {
-    creditNoteNo = String(payload.creditNoteNo || payload.customCreditNoteNo).trim();
-  }
+  // if (payload.creditNoteNo || payload.customCreditNoteNo) {
+  //   creditNoteNo = String(payload.creditNoteNo || payload.customCreditNoteNo).trim();
+  // }
 
   if (isCreditNote) {
     const [retNum, cnNum] = await Promise.all([
@@ -2151,10 +2179,23 @@ const dispatchReturnBox = async (
   let creditNoteNoToSet = returnDoc.creditNoteNo;
   let creditNoteDateToSet = returnDoc.creditNoteDate;
 
+  // Check if existing creditNoteNoToSet is missing OR taken by another credit note document
+  let needsNewNumber = !creditNoteNoToSet;
+  if (creditNoteNoToSet && (!customCreditNoteNo || !String(customCreditNoteNo).trim())) {
+    const existingConflict = await CreditNote.findOne({
+      workspaceId: returnDoc.workspaceId?._id || returnDoc.workspaceId,
+      creditNoteNo: creditNoteNoToSet,
+      sourceReturnId: { $ne: returnDoc._id },
+    }).select("_id").lean();
+    if (existingConflict) {
+      needsNewNumber = true;
+    }
+  }
+
   if (customCreditNoteNo && String(customCreditNoteNo).trim()) {
     creditNoteNoToSet = String(customCreditNoteNo).trim();
     if (!creditNoteDateToSet) creditNoteDateToSet = new Date();
-  } else if (!creditNoteNoToSet) {
+  } else if (needsNewNumber) {
     let branchCode = "BR01";
     const originBranchId = returnDoc.branchId?._id || returnDoc.branchId;
     if (originBranchId) {

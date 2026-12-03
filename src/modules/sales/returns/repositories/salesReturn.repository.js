@@ -57,7 +57,7 @@ const findSalesReturns = async (query = {}, options = {}) => {
   const page = Math.max(1, parseInt(options.page, 10) || 1);
   const limit = Math.max(1, parseInt(options.limit, 10) || 50);
   const skip = (page - 1) * limit;
-  const sort = options.sort || { date: -1, createdAt: -1 };
+  const sort = options.sort || { createdAt: -1, _id: -1 };
   const isSummary = options.isSummary !== false;
 
   let queryBuilder = SalesReturn.find(query);

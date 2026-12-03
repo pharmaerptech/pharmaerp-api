@@ -306,6 +306,8 @@ salesReturnSchema.pre("save", function () {
 });
 
 salesReturnSchema.index({ workspaceId: 1, returnNo: 1 }, { unique: true });
+salesReturnSchema.index({ workspaceId: 1, companyId: 1, branchId: 1, createdAt: -1 });
+salesReturnSchema.index({ workspaceId: 1, createdAt: -1 });
 salesReturnSchema.index({ workspaceId: 1, companyId: 1, branchId: 1, date: -1 });
 salesReturnSchema.index({ workspaceId: 1, customerId: 1, date: -1 });
 

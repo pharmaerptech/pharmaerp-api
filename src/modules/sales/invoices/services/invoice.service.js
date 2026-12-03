@@ -1702,12 +1702,29 @@ const recordCustomerSale = async (customerId, saleData, companyId, workspaceId, 
     }
   }
 
-  // Enforce B2C invoice creation if customer does not have a valid GST number
-  const resolvedCustomerGstin = (customer?.gstNumber || customer?.gstin || saleData.customerGstin || "").trim().toUpperCase();
-  const customerHasValidGst = resolvedCustomerGstin.length >= 15 && /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(resolvedCustomerGstin);
-  let effectiveBillingMode = saleData.billingMode || "B2C";
-  if (String(effectiveBillingMode).toUpperCase() === "B2B" && !customerHasValidGst) {
-    effectiveBillingMode = "B2C";
+  // Resolve billingMode:
+  // 1. If explicitly specified in saleData (e.g. B2B or B2C), honor it.
+  // 2. If customer is designated as B2B party, default to B2B.
+  // 3. Do NOT downgrade B2B invoices to B2C even if customer does not have a 15-digit GSTIN
+  //    (Unregistered B2B businesses, rural clinics/dispensaries are valid B2B trade customers;
+  //     tax ledger handles GSTR-1 classification appropriately).
+  const isCustomerB2B =
+    Boolean(customer?.isB2B) ||
+    [
+      "b2b",
+      "wholesale",
+      "hospital",
+      "clinic",
+      "corporate",
+      "distributor",
+      "institution",
+    ].includes(String(customer?.customerType || "").toLowerCase());
+
+  let effectiveBillingMode = "B2C";
+  if (saleData.billingMode) {
+    effectiveBillingMode = String(saleData.billingMode).toUpperCase() === "B2B" ? "B2B" : saleData.billingMode;
+  } else if (isCustomerB2B) {
+    effectiveBillingMode = "B2B";
   }
 
   // Detect inter-company counterparty (e.g. Pahuch buying from Agam)
@@ -2000,13 +2017,22 @@ const updateCustomerSale = async (invoiceId, customerId, saleData, companyId, wo
       existingInvoice.shiftId = saleData.shiftId;
     }
     if (saleData.billingMode) {
-      const updateCustGstin = (customer?.gstNumber || customer?.gstin || saleData.customerGstin || "").trim().toUpperCase();
-      const updateCustHasGst = updateCustGstin.length >= 15 && /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(updateCustGstin);
-      let effectiveMode = saleData.billingMode;
-      if (String(effectiveMode).toUpperCase() === "B2B" && !updateCustHasGst) {
-        effectiveMode = "B2C";
+      existingInvoice.billingMode = String(saleData.billingMode).toUpperCase() === "B2B" ? "B2B" : saleData.billingMode;
+    } else if (customer) {
+      const isCustB2B =
+        Boolean(customer?.isB2B) ||
+        [
+          "b2b",
+          "wholesale",
+          "hospital",
+          "clinic",
+          "corporate",
+          "distributor",
+          "institution",
+        ].includes(String(customer?.customerType || "").toLowerCase());
+      if (isCustB2B && (!existingInvoice.billingMode || existingInvoice.billingMode === "B2C")) {
+        existingInvoice.billingMode = "B2B";
       }
-      existingInvoice.billingMode = effectiveMode;
     }
     existingInvoice.subtotal = Number(saleData.subtotal !== undefined ? saleData.subtotal : existingInvoice.subtotal);
     existingInvoice.discount = Number(saleData.discount !== undefined ? saleData.discount : existingInvoice.discount);
