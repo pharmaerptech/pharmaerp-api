@@ -18,6 +18,7 @@ import {
   importLegacyBills,
   getIncomingConsignments,
   acceptIncomingConsignment,
+  rejectIncomingConsignment,
   parsePurchaseBillImport,
 } from "../controllers/purchaseBill.controller.js";
 import multer from "multer";
@@ -29,6 +30,7 @@ import {
   updatePurchaseBillSchema,
   purchaseBillIdParamSchema,
   getPurchaseBillsQuerySchema,
+  rejectIncomingConsignmentSchema,
 } from "../validations/purchaseBill.validation.js";
 
 const router = Router();
@@ -60,6 +62,11 @@ router.get(
 // Incoming inter-company consignments (before /:billId)
 router.get("/incoming-consignments", getIncomingConsignments);
 router.post("/incoming-consignments/:invoiceId/accept", acceptIncomingConsignment);
+router.post(
+  "/incoming-consignments/:invoiceId/reject",
+  validate(rejectIncomingConsignmentSchema),
+  rejectIncomingConsignment
+);
 
 // Parse purchase bill import (PDF, raw text, or sample invoice)
 router.post("/parse-import", upload.single("file"), parsePurchaseBillImport);

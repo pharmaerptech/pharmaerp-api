@@ -47,10 +47,26 @@ const resolveOrProvisionItems = async (workspaceId, items, userId) => {
 
   for (const item of items) {
     let resolvedProductId = item.productId || null;
+    let wsProd = null;
+
+    if (resolvedProductId) {
+      try {
+        wsProd = await WorkspaceProduct.findOne({
+          _id: resolvedProductId,
+          workspaceId,
+          isDeleted: false,
+        });
+      } catch {
+        wsProd = null;
+      }
+      if (!wsProd) {
+        resolvedProductId = null;
+      }
+    }
 
     if (!resolvedProductId && item.name && String(item.name).trim()) {
       const cleanName = String(item.name).trim();
-      let wsProd = await WorkspaceProduct.findOne({
+      wsProd = await WorkspaceProduct.findOne({
         workspaceId,
         isDeleted: false,
         name: { $regex: new RegExp(`^${cleanName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") },
@@ -71,6 +87,7 @@ const resolveOrProvisionItems = async (workspaceId, items, userId) => {
             rateA: Number(item.rateA || item.rate) || 0,
             rateB: Number(item.rateB || item.rate) || 0,
             rateC: Number(item.rateC || item.rate) || 0,
+            rateCPercentage: Number(item.cRatePct) || 0,
             finalRateA: Number(item.rateA || item.rate) || 0,
             finalRateB: Number(item.rateB || item.rate) || 0,
             finalRateC: Number(item.rateC || item.rate) || 0,
@@ -91,10 +108,17 @@ const resolveOrProvisionItems = async (workspaceId, items, userId) => {
       }
     }
 
+    const inputCRatePct = Number(item.cRatePct) || 0;
+    const resolvedCRatePct =
+      inputCRatePct > 0
+        ? inputCRatePct
+        : Number(wsProd?.rateCPercentage || 0);
+
     resolved.push({
       ...item,
       hsn: item.hsn ? String(item.hsn).trim() : "3004",
       productId: resolvedProductId,
+      cRatePct: resolvedCRatePct,
     });
   }
 
@@ -230,7 +254,7 @@ const createPurchaseBill = async (workspaceId, companyId, userId, payload) => {
     grandTotal: grandTotal || 0,
     amountPaid: amountPaid || 0,
     amountDue: amountDue !== undefined ? amountDue : ((grandTotal || 0) - (amountPaid || 0)),
-    status: "CONFIRMED",
+    status: payload.status || "CONFIRMED",
     createdBy: userId,
     isInterCompany: Boolean(payload.isInterCompany || payload.originSaleInvoiceId),
     originSaleInvoiceId: payload.originSaleInvoiceId || null,
@@ -242,7 +266,8 @@ const createPurchaseBill = async (workspaceId, companyId, userId, payload) => {
       await SalesInvoice.updateOne(
         {
           _id: payload.originSaleInvoiceId,
-          inwardStatus: { $ne: "ACCEPTED" },
+          destinationCompanyId: new mongoose.Types.ObjectId(companyId),
+          inwardStatus: { $in: ["PENDING", "NONE", null] },
         },
         {
           $set: {
@@ -553,7 +578,7 @@ const ingestPurchaseBill = async (billId, workspaceId, companyId, branchId, user
     if (item.rateC !== undefined) {
       productUpdate.rateC = item.rateC;
     }
-    if (item.cRatePct !== undefined) {
+    if (item.cRatePct !== undefined && Number(item.cRatePct) > 0) {
       productUpdate.rateCPercentage = item.cRatePct;
     }
     if (item.finalRateC !== undefined) productUpdate.finalRateC = item.finalRateC;
@@ -1283,83 +1308,159 @@ const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => 
 
 const escapeRegex = (str) => String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/**
- * Helper to resolve or auto-provision a Supplier record for an origin sister company in the receiving company
- */
-const resolveOrCreateSupplierForOriginCompany = async (
-  workspaceId,
-  destinationCompanyId,
-  originCompanyId,
-  branchId = null
-) => {
-  if (!originCompanyId) return null;
-  const originCompany = await Company.findById(originCompanyId).lean();
-  if (!originCompany) return null;
+const normalizePhone10 = (val) => {
+  const digits = String(val || "").replace(/\D/g, "");
+  return digits.length >= 10 ? digits.slice(-10) : digits;
+};
+
+const extractCompanyMobile = (company) => {
+  return (
+    company?.phones?.mobile ||
+    company?.phones?.whatsapp ||
+    company?.phone?.mobile ||
+    (typeof company?.phone === "string" ? company.phone : "") ||
+    ""
+  ).trim();
+};
+
+const findMatchingSupplierForOriginCompany = (suppliers = [], originCompany = null) => {
+  if (!originCompany || !Array.isArray(suppliers) || suppliers.length === 0) {
+    return null;
+  }
+
+  const originPhone = normalizePhone10(extractCompanyMobile(originCompany));
+  if (originPhone.length >= 7) {
+    return (
+      suppliers.find((s) => {
+        const sMobile = normalizePhone10(s.mobile);
+        const sAlt = normalizePhone10(s.alternateMobile);
+        return (sMobile && sMobile === originPhone) || (sAlt && sAlt === originPhone);
+      }) || null
+    );
+  }
 
   const originGst = (originCompany?.gstin || originCompany?.gstNumber || "").trim().toUpperCase();
-  const originName = (originCompany?.name || originCompany?.legalName || "").trim();
-
-  let supplier = null;
-  if (originGst || originName) {
-    supplier = await Supplier.findOne({
-      workspaceId: new mongoose.Types.ObjectId(workspaceId),
-      companyId: new mongoose.Types.ObjectId(destinationCompanyId),
-      isDeleted: false,
-      $or: [
-        ...(originGst ? [{ gstNumber: originGst }] : []),
-        ...(originName ? [{ businessName: { $regex: new RegExp(`^${escapeRegex(originName)}$`, "i") } }] : []),
-      ],
-    }).lean();
+  if (originGst) {
+    const gstMatch = suppliers.find(
+      (s) => (s.gstNumber || "").trim().toUpperCase() === originGst,
+    );
+    if (gstMatch) return gstMatch;
   }
 
-  if (!supplier) {
-    const nextCode = `SUP-${Date.now().toString().slice(-4)}`;
-    supplier = await Supplier.create({
-      workspaceId,
-      companyId: destinationCompanyId,
-      branchId: branchId || null,
-      supplierCode: nextCode,
-      businessName: originName || "Inter-Company Supplier",
-      gstNumber: originGst || null,
-      panNumber: originGst && originGst.length >= 10 ? originGst.substring(2, 12) : null,
-      contactPerson: originName || "Inter-Company",
-      address: originCompany?.address || {},
-      creditDays: 30,
-      supplierType: "Distributor",
-    });
+  const originName = (originCompany?.name || originCompany?.legalName || "").trim().toLowerCase();
+  if (originName) {
+    const nameMatch = suppliers.find(
+      (s) => (s.businessName || "").trim().toLowerCase() === originName,
+    );
+    if (nameMatch) return nameMatch;
   }
+
+  return null;
+};
+
+const toSupplierSummary = (supplier, originCompany = null) => {
+  if (supplier) {
+    return {
+      _id: supplier._id,
+      id: supplier._id,
+      businessName: supplier.businessName,
+      name: supplier.businessName,
+      gstNumber: supplier.gstNumber || "",
+      mobile: supplier.mobile || "",
+    };
+  }
+
+  const originName = (originCompany?.name || originCompany?.legalName || "Supplier Company").trim();
+  const originGst = (originCompany?.gstin || originCompany?.gstNumber || "").trim().toUpperCase();
+  const originMobile = extractCompanyMobile(originCompany);
 
   return {
-    _id: supplier._id,
-    id: supplier._id,
-    businessName: supplier.businessName,
-    name: supplier.businessName,
-    gstNumber: supplier.gstNumber || "",
-    mobile: supplier.mobile || "",
+    _id: null,
+    id: null,
+    businessName: originName,
+    name: originName,
+    gstNumber: originGst,
+    mobile: originMobile,
+  };
+};
+
+const mapSaleItemToPurchaseItem = (it) => {
+  const qty = Number(it.qty || it.quantity || 0);
+  const freeQty = Number(it.freeQty || 0);
+  const rate = Number(it.rate || it.unitPrice || it.price || 0);
+  const mrp = Number(it.mrp || rate);
+  const gst = Number(it.gst || it.gstRate || it.hsnTaxpercent || 0);
+  const disc = Number(it.disc || it.discount || it.itemDiscount || 0);
+  const amount = Number(it.amount || it.total || qty * rate);
+  const hsn = it.hsn ? String(it.hsn).trim() : (it.hsnCode ? String(it.hsnCode).trim() : "3004");
+  const pack = it.pack || it.packSize || "";
+  const name = it.name || it.productName || it.displayName || "Medicine";
+  const batch = it.batch || it.batchNo || "";
+  const expiry = it.expiry || it.expDate || it.expiryDate || "";
+
+  const calculatedSch = (qty > 0 && freeQty > 0)
+    ? Number(((freeQty / (qty + freeQty)) * 100).toFixed(2))
+    : 0;
+  const resolvedScheme = Number(
+    it.saleScheme ||
+    it.schPct ||
+    it.schemeDiscountPercent ||
+    it.schemePercent ||
+    it.schemeDisc ||
+    it.scheme ||
+    calculatedSch ||
+    0
+  );
+
+  return {
+    productId: it.productId || it.product_id || it.workspaceProductId || null,
+    name,
+    pack,
+    batch,
+    expiry,
+    qty,
+    freeQty,
+    schPct: resolvedScheme,
+    disc,
+    cRatePct: 0,
+    mrp,
+    hsn,
+    gst,
+    rate,
+    amount,
+    rateA: Number(it.rateA || rate),
+    rateB: Number(it.rateB || rate),
+    rateC: Number(it.rateC || rate),
+    finalRateA: Number(it.finalRateA || 0),
+    finalRateB: Number(it.finalRateB || 0),
+    finalRateC: Number(it.finalRateC || 0),
+    saleScheme: resolvedScheme,
+    schemeDiscountPercent: resolvedScheme,
   };
 };
 
 /**
- * Get paginated list of Incoming Inter-Company Consignments (Sales Invoices billed by sister companies)
+ * Get paginated list of Incoming Inter-Company Purchases (Sales Invoices billed by other PharmaERP companies)
  */
 const getIncomingConsignments = async (workspaceId, companyId, query = {}) => {
   const page = Math.max(1, parseInt(query.page, 10) || 1);
   const limit = Math.max(1, parseInt(query.limit, 10) || 20);
   const skip = (page - 1) * limit;
 
-  const filter = {
-    workspaceId: new mongoose.Types.ObjectId(workspaceId),
-    destinationCompanyId: new mongoose.Types.ObjectId(companyId),
-    companyId: { $ne: new mongoose.Types.ObjectId(companyId) },
+  const destinationObjId = new mongoose.Types.ObjectId(companyId);
+
+  const baseFilter = {
+    destinationCompanyId: destinationObjId,
+    companyId: { $ne: destinationObjId },
     isDeleted: { $ne: true },
     status: { $ne: "Cancelled" },
   };
 
+  const filter = { ...baseFilter };
+
   if (query.status && query.status !== "all") {
     if (query.status === "PENDING") {
       filter.inwardStatus = { $in: ["PENDING", null] };
-    } else if (query.status === "ACCEPTED") {
-      filter.inwardStatus = "ACCEPTED";
     } else {
       filter.inwardStatus = query.status;
     }
@@ -1375,9 +1476,9 @@ const getIncomingConsignments = async (workspaceId, companyId, query = {}) => {
     ];
   }
 
-  const [invoices, total] = await Promise.all([
+  const [invoices, total, destinationSuppliers, pendingCount] = await Promise.all([
     SalesInvoice.find(filter)
-      .populate("companyId", "name legalName gstin gstNumber code address phone")
+      .populate("companyId", "name legalName gstin gstNumber code address phones email")
       .populate("branchId", "name branchCode address")
       .populate("inwardPurchaseBillId", "purchaseBillNo status grandTotal createdAt")
       .sort({ date: -1, createdAt: -1 })
@@ -1385,119 +1486,137 @@ const getIncomingConsignments = async (workspaceId, companyId, query = {}) => {
       .limit(limit)
       .lean(),
     SalesInvoice.countDocuments(filter),
+    Supplier.find({
+      workspaceId: new mongoose.Types.ObjectId(workspaceId),
+      companyId: destinationObjId,
+      isDeleted: false,
+    })
+      .select("_id businessName mobile alternateMobile gstNumber")
+      .lean(),
+    SalesInvoice.countDocuments({
+      ...baseFilter,
+      inwardStatus: { $in: ["PENDING", null] },
+    }),
   ]);
 
-  const mapped = await Promise.all(
-    (invoices || []).map(async (doc) => {
-      const originCompId = doc.companyId?._id || doc.companyId;
-      let resolvedSupplier = null;
-      try {
-        resolvedSupplier = await resolveOrCreateSupplierForOriginCompany(
-          workspaceId,
-          companyId,
-          originCompId
-        );
-      } catch (sErr) {
-        console.error("Error resolving supplier for consignment:", sErr);
+  const wsProdById = new Map();
+  const wsProdByName = new Map();
+
+  const itemNames = new Set();
+  const sameWorkspaceProductIds = [];
+  for (const doc of invoices || []) {
+    const sameWs = !doc.workspaceId || String(doc.workspaceId) === String(workspaceId);
+    for (const it of doc.items || []) {
+      const cleanName = String(it.name || it.productName || it.displayName || "").trim();
+      if (cleanName) itemNames.add(cleanName);
+      if (sameWs && (it.productId || it.product_id || it.workspaceProductId)) {
+        sameWorkspaceProductIds.push(it.productId || it.product_id || it.workspaceProductId);
+      }
+    }
+  }
+
+  if (itemNames.size > 0 || sameWorkspaceProductIds.length > 0) {
+    try {
+      const nameRegexes = Array.from(itemNames).map(
+        (n) => new RegExp(`^${escapeRegex(n)}$`, "i"),
+      );
+      const orClauses = [];
+      if (nameRegexes.length > 0) orClauses.push({ name: { $in: nameRegexes } });
+      if (sameWorkspaceProductIds.length > 0) orClauses.push({ _id: { $in: sameWorkspaceProductIds } });
+
+      const wsProducts = await WorkspaceProduct.find({
+        workspaceId: new mongoose.Types.ObjectId(workspaceId),
+        isDeleted: false,
+        $or: orClauses,
+      })
+        .select("_id name rateCPercentage retailerMarginPercent stockistMarginPercent")
+        .lean();
+
+      for (const wp of wsProducts || []) {
+        wsProdById.set(String(wp._id), wp);
+        const key = String(wp.name || "").trim().toLowerCase();
+        if (key && !wsProdByName.has(key)) {
+          wsProdByName.set(key, wp);
+        }
+      }
+    } catch (wpErr) {
+      console.warn("[Incoming Purchases] Buyer WorkspaceProduct lookup warning:", wpErr?.message);
+    }
+  }
+
+  const mapped = (invoices || []).map((doc) => {
+    const originCompany = doc.companyId && typeof doc.companyId === "object" ? doc.companyId : null;
+    const originCompId = originCompany?._id || doc.companyId;
+    const matchedSupplier = findMatchingSupplierForOriginCompany(destinationSuppliers, originCompany);
+    const resolvedSupplier = toSupplierSummary(matchedSupplier, originCompany);
+
+    const isCrossWorkspace =
+      doc.workspaceId &&
+      String(doc.workspaceId) !== String(workspaceId);
+    const cartItems = (doc.items || []).map((it) => {
+      const mappedItem = mapSaleItemToPurchaseItem(it);
+      const nameKey = String(mappedItem.name || "").trim().toLowerCase();
+      const matchedWsProd =
+        (!isCrossWorkspace && mappedItem.productId && wsProdById.get(String(mappedItem.productId))) ||
+        (nameKey ? wsProdByName.get(nameKey) : null) ||
+        null;
+
+      if (matchedWsProd) {
+        mappedItem.productId = matchedWsProd._id;
+        const wsCRatePct = Number(matchedWsProd.rateCPercentage) || 0;
+        mappedItem.cRatePct = wsCRatePct;
+        mappedItem.rateCPercentage = wsCRatePct;
+      } else {
+        if (isCrossWorkspace) {
+          mappedItem.productId = null;
+        }
+        mappedItem.cRatePct = 0;
+        mappedItem.rateCPercentage = 0;
       }
 
-      const cartItems = (doc.items || []).map((it) => {
-        const qty = Number(it.qty || it.quantity || 0);
-        const freeQty = Number(it.freeQty || 0);
-        const rate = Number(it.rate || it.unitPrice || it.price || 0);
-        const mrp = Number(it.mrp || rate);
-        const gst = Number(it.gst || it.gstRate || it.hsnTaxpercent || 0);
-        const disc = Number(it.disc || it.discount || it.itemDiscount || 0);
-        const amount = Number(it.amount || it.total || qty * rate);
-        const hsn = it.hsn ? String(it.hsn).trim() : (it.hsnCode ? String(it.hsnCode).trim() : "3004");
-        const pack = it.pack || it.packSize || "";
-        const name = it.name || it.productName || it.displayName || "Medicine";
-        const batch = it.batch || it.batchNo || "";
-        const expiry = it.expiry || it.expDate || it.expiryDate || "";
-
-        const calculatedSch = (qty > 0 && freeQty > 0)
-          ? Number(((freeQty / (qty + freeQty)) * 100).toFixed(2))
-          : 0;
-        const resolvedScheme = Number(
-          it.schPct ||
-          it.saleScheme ||
-          it.schemeDiscountPercent ||
-          it.schemePercent ||
-          it.schemeDisc ||
-          it.scheme ||
-          calculatedSch ||
-          0
-        );
-
-        return {
-          id: `${it.productId || it._id || Date.now()}-${Math.random()}`,
-          productId: it.productId || it.product_id || it.workspaceProductId || null,
-          name,
-          pack,
-          batch,
-          expiry,
-          qty,
-          freeQty,
-          schPct: resolvedScheme,
-          saleScheme: resolvedScheme,
-          schemeDiscountPercent: resolvedScheme,
-          disc,
-          cRatePct: Number(it.cRatePct || 0),
-          mrp,
-          hsn,
-          gst,
-          rate,
-          amount,
-          rateA: Number(it.rateA || rate),
-          rateB: Number(it.rateB || rate),
-          rateC: Number(it.rateC || rate),
-          retailerMarginPercent: 20,
-          stockistMarginPercent: 10,
-        };
-      });
-
       return {
-        _id: doc._id,
-        invoiceNo: doc.invoiceNo,
-        originCompany: {
-          _id: originCompId,
-          name: doc.companyId?.name || "Supplier Company",
-          legalName: doc.companyId?.legalName || "",
-          gstNumber: doc.companyId?.gstin || doc.companyId?.gstNumber || "",
-          address: doc.companyId?.address || {},
-          phone: doc.companyId?.phone || {},
-        },
-        originBranch: {
-          _id: doc.branchId?._id || doc.branchId,
-          name: doc.branchId?.name || "Main Branch",
-          branchCode: doc.branchId?.branchCode || "",
-        },
-        supplier: resolvedSupplier,
-        cartItems,
-        date: doc.date,
-        subtotal: doc.subtotal,
-        discount: doc.discount,
-        schemeDiscount: doc.schemeDiscount || 0,
-        tax: doc.tax,
-        grandTotal: doc.grandTotal,
-        itemCount: (doc.items || []).length,
-        items: doc.items || [],
-        inwardStatus: doc.inwardStatus || "PENDING",
-        inwardPurchaseBillId: doc.inwardPurchaseBillId?._id || doc.inwardPurchaseBillId,
-        inwardPurchaseBillNo: doc.inwardPurchaseBillNo || doc.inwardPurchaseBillId?.purchaseBillNo || null,
-        inwardAcceptedAt: doc.inwardAcceptedAt,
-        createdAt: doc.createdAt,
+        id: `${it.productId || it._id || Date.now()}-${Math.random()}`,
+        ...mappedItem,
+        retailerMarginPercent: Number(matchedWsProd?.retailerMarginPercent) || 20,
+        stockistMarginPercent: Number(matchedWsProd?.stockistMarginPercent) || 10,
       };
-    })
-  );
+    });
 
-  const pendingCount = await SalesInvoice.countDocuments({
-    workspaceId: new mongoose.Types.ObjectId(workspaceId),
-    destinationCompanyId: new mongoose.Types.ObjectId(companyId),
-    companyId: { $ne: new mongoose.Types.ObjectId(companyId) },
-    isDeleted: { $ne: true },
-    status: { $ne: "Cancelled" },
-    inwardStatus: { $in: ["PENDING", null] },
+    return {
+      _id: doc._id,
+      invoiceNo: doc.invoiceNo,
+      originCompany: {
+        _id: originCompId,
+        name: originCompany?.name || "Supplier Company",
+        legalName: originCompany?.legalName || "",
+        gstNumber: originCompany?.gstin || originCompany?.gstNumber || "",
+        mobile: extractCompanyMobile(originCompany),
+        address: originCompany?.address || {},
+        phones: originCompany?.phones || {},
+      },
+      originBranch: {
+        _id: doc.branchId?._id || doc.branchId,
+        name: doc.branchId?.name || "Main Branch",
+        branchCode: doc.branchId?.branchCode || "",
+      },
+      supplier: resolvedSupplier,
+      cartItems,
+      date: doc.date,
+      subtotal: doc.subtotal || 0,
+      discount: doc.discount || 0,
+      schemeDiscount: doc.schemeDiscount || 0,
+      tax: doc.tax || 0,
+      grandTotal: doc.grandTotal || 0,
+      itemCount: (doc.items || []).length,
+      items: doc.items || [],
+      inwardStatus: doc.inwardStatus || "PENDING",
+      inwardPurchaseBillId: doc.inwardPurchaseBillId?._id || doc.inwardPurchaseBillId || null,
+      inwardPurchaseBillNo: doc.inwardPurchaseBillNo || doc.inwardPurchaseBillId?.purchaseBillNo || null,
+      inwardAcceptedAt: doc.inwardAcceptedAt || null,
+      inwardRejectedAt: doc.inwardRejectedAt || null,
+      inwardRejectionReason: doc.inwardRejectionReason || null,
+      createdAt: doc.createdAt,
+    };
   });
 
   return {
@@ -1511,7 +1630,7 @@ const getIncomingConsignments = async (workspaceId, companyId, query = {}) => {
 };
 
 /**
- * Accept an Incoming Consignment and materialize it into an official Purchase Bill in the receiving company
+ * Accept an Incoming Purchase and materialize it as a DRAFT Purchase Bill in the receiving company
  */
 const acceptIncomingConsignment = async (
   invoiceId,
@@ -1525,10 +1644,10 @@ const acceptIncomingConsignment = async (
     throw new ApiError(400, "Invalid invoice ID");
   }
 
+  const destinationObjId = new mongoose.Types.ObjectId(destinationCompanyId);
   const invoice = await SalesInvoice.findOne({
     _id: invoiceId,
-    workspaceId: new mongoose.Types.ObjectId(workspaceId),
-    destinationCompanyId: new mongoose.Types.ObjectId(destinationCompanyId),
+    destinationCompanyId: destinationObjId,
     isDeleted: { $ne: true },
   });
 
@@ -1547,6 +1666,10 @@ const acceptIncomingConsignment = async (
     );
   }
 
+  if (invoice.inwardStatus === "REJECTED") {
+    throw new ApiError(400, "Cannot accept an incoming purchase that has already been rejected");
+  }
+
   // 1. Resolve Destination Branch
   let resolvedBranchId = targetBranchId || options.branchId || null;
   if (!resolvedBranchId) {
@@ -1558,23 +1681,19 @@ const acceptIncomingConsignment = async (
     } catch {}
   }
 
-  // 2. Resolve or provision Supplier record in destination company
+  // 2. Resolve or provision Supplier record in destination company (phone-first)
   const originCompany = await Company.findById(invoice.companyId).lean();
   const originGst = (originCompany?.gstin || originCompany?.gstNumber || "").trim().toUpperCase();
   const originName = (originCompany?.name || originCompany?.legalName || "").trim();
+  const originMobile = extractCompanyMobile(originCompany);
 
-  let supplier = null;
-  if (originGst || originName) {
-    supplier = await Supplier.findOne({
-      workspaceId: new mongoose.Types.ObjectId(workspaceId),
-      companyId: new mongoose.Types.ObjectId(destinationCompanyId),
-      isDeleted: false,
-      $or: [
-        ...(originGst ? [{ gstNumber: originGst }] : []),
-        ...(originName ? [{ businessName: { $regex: new RegExp(`^${escapeRegex(originName)}$`, "i") } }] : []),
-      ],
-    });
-  }
+  const destinationSuppliers = await Supplier.find({
+    workspaceId: new mongoose.Types.ObjectId(workspaceId),
+    companyId: destinationObjId,
+    isDeleted: false,
+  }).lean();
+
+  let supplier = findMatchingSupplierForOriginCompany(destinationSuppliers, originCompany);
 
   if (!supplier) {
     const nextCode = `SUP-${Date.now().toString().slice(-4)}`;
@@ -1584,72 +1703,30 @@ const acceptIncomingConsignment = async (
       branchId: resolvedBranchId || null,
       supplierCode: nextCode,
       businessName: originName || "Inter-Company Supplier",
+      mobile: originMobile || null,
+      email: originCompany?.email || null,
       gstNumber: originGst || null,
       panNumber: originGst && originGst.length >= 10 ? originGst.substring(2, 12) : null,
       contactPerson: originName || "Inter-Company",
       address: originCompany?.address || {},
       creditDays: 30,
-      supplierType: "Distributor",
+      supplierType: "distributor",
     });
   }
 
-  // 3. Map line items
+  // 3. Map line items (clear seller-workspace productId when buyer is in a different workspace so resolveOrProvisionItems resolves in buyer's catalog)
+  const isCrossWorkspace =
+    invoice.workspaceId &&
+    String(invoice.workspaceId) !== String(workspaceId);
   const mappedItems = (invoice.items || []).map((it) => {
-    const qty = Number(it.qty || it.quantity || 0);
-    const freeQty = Number(it.freeQty || 0);
-    const rate = Number(it.rate || it.unitPrice || it.price || 0);
-    const mrp = Number(it.mrp || rate);
-    const gst = Number(it.gst || it.gstRate || it.hsnTaxpercent || 0);
-    const disc = Number(it.disc || it.discount || it.itemDiscount || 0);
-    const amount = Number(it.amount || it.total || (qty * rate));
-    const hsn = it.hsn ? String(it.hsn).trim() : (it.hsnCode ? String(it.hsnCode).trim() : "3004");
-    const pack = it.pack || it.packSize || "";
-    const name = it.name || it.productName || it.displayName || "Medicine";
-    const batch = it.batch || it.batchNo || "";
-    const expiry = it.expiry || it.expDate || it.expiryDate || "";
-
-    const calculatedSch = (qty > 0 && freeQty > 0)
-      ? Number(((freeQty / (qty + freeQty)) * 100).toFixed(2))
-      : 0;
-    const resolvedScheme = Number(
-      it.saleScheme ||
-      it.schPct ||
-      it.schemeDiscountPercent ||
-      it.schemePercent ||
-      it.schemeDisc ||
-      it.scheme ||
-      calculatedSch ||
-      0
-    );
-
-    return {
-      productId: it.productId || it.product_id || it.workspaceProductId || null,
-      name,
-      pack,
-      batch,
-      expiry,
-      qty,
-      freeQty,
-      schPct: resolvedScheme,
-      disc,
-      cRatePct: 0,
-      mrp,
-      hsn,
-      gst,
-      rate,
-      amount,
-      rateA: Number(it.rateA || 0),
-      rateB: Number(it.rateB || 0),
-      rateC: Number(it.rateC || 0),
-      finalRateA: Number(it.finalRateA || 0),
-      finalRateB: Number(it.finalRateB || 0),
-      finalRateC: Number(it.finalRateC || 0),
-      saleScheme: resolvedScheme,
-      schemeDiscountPercent: resolvedScheme,
-    };
+    const mapped = mapSaleItemToPurchaseItem(it);
+    if (isCrossWorkspace) {
+      mapped.productId = null;
+    }
+    return mapped;
   });
 
-  // 4. Create Purchase Bill
+  // 4. Create Purchase Bill in DRAFT status (un-ingested so user can review/edit first)
   const billPayload = {
     supplierId: supplier._id,
     branchId: resolvedBranchId,
@@ -1666,6 +1743,7 @@ const acceptIncomingConsignment = async (
     grandTotal: invoice.grandTotal || 0,
     amountPaid: 0,
     amountDue: invoice.grandTotal || 0,
+    status: "DRAFT",
     isInterCompany: true,
     originSaleInvoiceId: invoice._id,
     originCompanyId: originCompany?._id || invoice.companyId,
@@ -1673,8 +1751,8 @@ const acceptIncomingConsignment = async (
 
   const createdBill = await createPurchaseBill(workspaceId, destinationCompanyId, userId, billPayload);
 
-  // 5. Ingest stock if requested
-  if (options.ingestStock !== false) {
+  // 5. Only ingest stock if explicitly requested
+  if (options.ingestStock === true) {
     try {
       await ingestPurchaseBill(createdBill._id, workspaceId, destinationCompanyId, resolvedBranchId, userId);
       createdBill.inventoryMaterialized = true;
@@ -1699,6 +1777,72 @@ const acceptIncomingConsignment = async (
   };
 };
 
+/**
+ * Reject an Incoming Purchase with a mandatory rejection reason
+ */
+const rejectIncomingConsignment = async (
+  invoiceId,
+  workspaceId,
+  destinationCompanyId,
+  userId,
+  payload = {}
+) => {
+  if (!mongoose.Types.ObjectId.isValid(invoiceId)) {
+    throw new ApiError(400, "Invalid invoice ID");
+  }
+
+  const reason = String(payload?.reason || "").trim();
+  if (!reason) {
+    throw new ApiError(400, "Rejection reason is required");
+  }
+
+  const destinationObjId = new mongoose.Types.ObjectId(destinationCompanyId);
+
+  const updated = await SalesInvoice.findOneAndUpdate(
+    {
+      _id: invoiceId,
+      destinationCompanyId: destinationObjId,
+      isDeleted: { $ne: true },
+      status: { $ne: "Cancelled" },
+      inwardStatus: { $in: ["PENDING", null] },
+    },
+    {
+      $set: {
+        inwardStatus: "REJECTED",
+        inwardRejectionReason: reason,
+        inwardRejectedAt: new Date(),
+        inwardRejectedBy: userId ? new mongoose.Types.ObjectId(userId) : null,
+      },
+    },
+    { new: true }
+  );
+
+  if (updated) {
+    return updated;
+  }
+
+  const existing = await SalesInvoice.findOne({
+    _id: invoiceId,
+    destinationCompanyId: destinationObjId,
+    isDeleted: { $ne: true },
+  }).lean();
+
+  if (!existing) {
+    throw new ApiError(404, "Incoming purchase record not found");
+  }
+  if (existing.status === "Cancelled") {
+    throw new ApiError(400, "Cannot reject a cancelled sale bill");
+  }
+  if (existing.inwardStatus === "ACCEPTED") {
+    throw new ApiError(400, "Cannot reject an incoming purchase that has already been accepted");
+  }
+  if (existing.inwardStatus === "REJECTED") {
+    throw new ApiError(400, "This incoming purchase has already been rejected");
+  }
+
+  throw new ApiError(400, "Incoming purchase cannot be rejected in its current state");
+};
+
 const purchaseBillService = {
   createPurchaseBill,
   updatePurchaseBill,
@@ -1710,6 +1854,7 @@ const purchaseBillService = {
   bulkPayPurchaseBills,
   getIncomingConsignments,
   acceptIncomingConsignment,
+  rejectIncomingConsignment,
 };
 
 export default purchaseBillService;

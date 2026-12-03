@@ -1241,58 +1241,44 @@ const postSaleAccounting = async ({
   }
 };
 
-/**
- * Dynamically resolves whether a B2B Customer represents an active Company
- * within the same workspace (an inter-company sales relationship).
- * Checks:
- * 1. Normalized GSTIN matching (customer.gstNumber === company.gstin/gstNumber)
- * 2. Exact or normalized business name / legal name matching
- */
-export const resolveInterCompanyBuyerCompany = async ({ workspaceId, currentCompanyId, customer }) => {
-  if (!workspaceId || !currentCompanyId || !customer) return null;
-  const currentCompanyObjId = new mongoose.Types.ObjectId(currentCompanyId);
-  const workspaceObjId = new mongoose.Types.ObjectId(workspaceId);
+const normalizePhone10 = (val) => {
+  const digits = String(val || "").replace(/\D/g, "");
+  return digits.length >= 10 ? digits.slice(-10) : digits;
+};
 
-  const workspaceCompanies = await Company.find({
-    workspaceId: workspaceObjId,
+/**
+ * Dynamically resolves whether a Customer represents an active Company
+ * anywhere in PharmaERP strictly using the Company's unique phone number
+ * (customer.mobile / alternateMobile === company.phones.mobile).
+ */
+export const resolveInterCompanyBuyerCompany = async ({ currentCompanyId, customer }) => {
+  if (!currentCompanyId || !customer) return null;
+
+  const custPhones = [
+    normalizePhone10(customer.mobile),
+    normalizePhone10(customer.alternateMobile),
+  ].filter((p) => p.length >= 7);
+
+  if (custPhones.length === 0) return null;
+
+  const currentCompanyObjId = new mongoose.Types.ObjectId(currentCompanyId);
+  const companies = await Company.find({
     _id: { $ne: currentCompanyObjId },
     isDeleted: false,
   })
-    .select("_id name legalName gstin gstNumber code address phone")
+    .select("_id workspaceId name legalName gstin gstNumber code address phones")
     .lean();
 
-  if (!workspaceCompanies || workspaceCompanies.length === 0) return null;
+  if (!companies || companies.length === 0) return null;
 
-  const custGst = (customer.gstNumber || customer.gstin || "").trim().toUpperCase();
-  const custName = (customer.businessName || customer.name || customer.displayName || "").trim().toLowerCase();
-
-  const normalizeName = (s) =>
-    String(s || "")
-      .toLowerCase()
-      .replace(/[^a-z0-9]/g, "");
-
-  const custNorm = normalizeName(custName);
-
-  for (const comp of workspaceCompanies) {
-    const compGst = (comp.gstin || comp.gstNumber || "").trim().toUpperCase();
-    if (custGst && compGst && custGst === compGst) {
-      return comp;
-    }
-
-    const compName = (comp.name || "").trim().toLowerCase();
-    const compLegal = (comp.legalName || "").trim().toLowerCase();
-    if (custName) {
-      if (compName && custName === compName) return comp;
-      if (compLegal && custName === compLegal) return comp;
-      const cNorm = normalizeName(compName);
-      const cLegalNorm = normalizeName(compLegal);
-      if (custNorm && (custNorm === cNorm || custNorm === cLegalNorm)) {
-        return comp;
-      }
-    }
-  }
-
-  return null;
+  return (
+    companies.find((comp) => {
+      const compPhone = normalizePhone10(
+        comp.phones?.mobile || comp.phone?.mobile || comp.phone,
+      );
+      return compPhone.length >= 7 && custPhones.includes(compPhone);
+    }) || null
+  );
 };
 
 const recordCustomerSale = async (customerId, saleData, companyId, workspaceId, user = null, existingSession = null) => {
@@ -2010,6 +1996,29 @@ const updateCustomerSale = async (invoiceId, customerId, saleData, companyId, wo
 
     // 5. Update existing invoice document in place (DO NOT DELETE, PRESERVE _id AND invoiceNo)
     existingInvoice.customerId = customer._id;
+    if (
+      existingInvoice.inwardStatus !== "ACCEPTED" &&
+      existingInvoice.inwardStatus !== "REJECTED"
+    ) {
+      try {
+        const destComp = await resolveInterCompanyBuyerCompany({
+          workspaceId,
+          currentCompanyId: companyId,
+          customer,
+        });
+        if (destComp) {
+          existingInvoice.isInterCompany = true;
+          existingInvoice.destinationCompanyId = destComp._id;
+          existingInvoice.inwardStatus = "PENDING";
+        } else {
+          existingInvoice.isInterCompany = false;
+          existingInvoice.destinationCompanyId = null;
+          existingInvoice.inwardStatus = "NONE";
+        }
+      } catch (icErr) {
+        console.warn("[Inter-Company Sale Update] Resolution warning:", icErr?.message);
+      }
+    }
     if (resolvedBranchId) {
       existingInvoice.branchId = resolvedBranchId;
     }

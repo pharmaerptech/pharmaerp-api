@@ -280,7 +280,7 @@ const invoiceSchema = new mongoose.Schema(
     },
     inwardStatus: {
       type: String,
-      enum: ["NONE", "PENDING", "ACCEPTED"],
+      enum: ["NONE", "PENDING", "ACCEPTED", "REJECTED", "CANCELLED"],
       default: "NONE",
       index: true,
     },
@@ -303,6 +303,20 @@ const invoiceSchema = new mongoose.Schema(
       ref: "User",
       default: null,
     },
+    inwardRejectedAt: {
+      type: Date,
+      default: null,
+    },
+    inwardRejectedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    inwardRejectionReason: {
+      type: String,
+      trim: true,
+      default: null,
+    },
   },
   {
     timestamps: true,
@@ -316,6 +330,7 @@ invoiceSchema.index({ companyId: 1, paymentQrId: 1, date: -1 });
 // Per-UPI analytics: split-payment UPI sub-items
 invoiceSchema.index({ companyId: 1, "payments.paymentQrId": 1, date: -1 });
 invoiceSchema.index({ workspaceId: 1, destinationCompanyId: 1, inwardStatus: 1, date: -1 });
+invoiceSchema.index({ destinationCompanyId: 1, inwardStatus: 1, date: -1 });
 
 const SalesInvoice = mongoose.model("SalesInvoice", invoiceSchema);
 

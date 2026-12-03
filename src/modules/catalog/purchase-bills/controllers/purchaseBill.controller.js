@@ -191,6 +191,20 @@ export const acceptIncomingConsignment = asyncHandler(async (req, res) => {
     .json(new ApiResponse(200, "Incoming consignment accepted as purchase bill successfully", result));
 });
 
+export const rejectIncomingConsignment = asyncHandler(async (req, res) => {
+  const result = await purchaseBillService.rejectIncomingConsignment(
+    req.params.invoiceId,
+    req.workspaceId,
+    req.companyId,
+    req.user._id,
+    req.body
+  );
+
+  return res
+    .status(200)
+    .json(new ApiResponse(200, "Incoming purchase rejected successfully", result));
+});
+
 export const parsePurchaseBillImport = asyncHandler(async (req, res) => {
   let rawText = "";
 
