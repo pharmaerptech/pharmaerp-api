@@ -35,9 +35,8 @@ import CustomerCreditTransaction from "../../../parties/customers/models/custome
 import customerAdvanceService from "../../../parties/customers/services/customerAdvance.service.js";
 import { CUSTOMER_TRANSACTION_TYPE, CREDIT_STATUS } from "../../../parties/customers/constants/customer.constant.js";
 import Customer from "../../../parties/customers/models/customer.model.js";
-import SharedContactGroup from "../../../parties/customers/models/sharedContactGroup.model.js";
-import CustomerRelationship from "../../../parties/customers/models/customerRelationship.model.js";
 import creditNoteService from "../../credit-notes/services/creditNote.service.js";
+import { resolveCustomerHistoryScope } from "../../../parties/customers/helpers/customerHistoryScope.js";
 
 const isCreditNotePayment = (pType) => {
   const s = String(pType || "").toLowerCase().replace(/[\s_-]/g, "");
@@ -2137,121 +2136,36 @@ const getCustomerSales = async (
   branchId = null,
   options = {}
 ) => {
-  const customer = await customerRepository.findCustomerById(customerId);
+  const { page = 1, limit = 10, memberId = null, includeFamily, search = "" } = options;
 
-  if (!customer) {
-    throw new ApiError(404, "Customer not found");
-  }
+  const {
+    customer,
+    effectiveCompanyId,
+    effectiveWorkspaceId,
+    familyMembers,
+    familyMemberMap,
+    targetCustomerIds,
+  } = await resolveCustomerHistoryScope({
+    customerId,
+    companyId,
+    workspaceId,
+    memberId,
+    includeFamily,
+    defaultIncludeFamily: true,
+  });
 
-  const { page = 1, limit = 10, memberId = null, includeFamily = true } = options;
-
-  let targetCustomerIds = [customerId];
-  const familyMembers = [];
-  const familyMemberMap = new Map();
-
-  // Always include the currently viewed customer as "Self"
-  const selfMember = {
-    customerId: customer._id,
-    _id: customer._id,
-    name: customer.name,
-    customerCode: customer.customerCode,
-    mobile: customer.mobile,
-    gender: customer.gender || null,
-    relation: "Self",
-    isSelf: true,
-  };
-  familyMembers.push(selfMember);
-  familyMemberMap.set(customer._id.toString(), selfMember);
-
-  // If customer is part of a SharedContactGroup, resolve all members and pairwise relations
-  if (customer.sharedContactGroupId) {
-    try {
-      const group = await SharedContactGroup.findOne({
-        _id: customer.sharedContactGroupId,
-        workspaceId,
-        companyId,
-      }).lean();
-
-      if (group && Array.isArray(group.members) && group.members.length > 0) {
-        const sortedMembers = [...group.members].sort(
-          (a, b) => (a.sequence || 1) - (b.sequence || 1)
-        );
-        const otherMemberIds = sortedMembers
-          .map((m) => m.customerId)
-          .filter((id) => id && id.toString() !== customer._id.toString());
-
-        if (otherMemberIds.length > 0) {
-          const [relatedCustomers, relationshipRecords] = await Promise.all([
-            Customer.find({
-              _id: { $in: otherMemberIds },
-              workspaceId,
-              companyId,
-              isDeleted: false,
-            })
-              .select("_id customerCode name mobile gender")
-              .lean(),
-            CustomerRelationship.find({
-              workspaceId,
-              companyId,
-              sourceCustomerId: customer._id,
-              targetCustomerId: { $in: otherMemberIds },
-            }).lean(),
-          ]);
-
-          const relMap = new Map(
-            relationshipRecords.map((r) => [r.targetCustomerId.toString(), r])
-          );
-          const custMap = new Map(
-            relatedCustomers.map((c) => [c._id.toString(), c])
-          );
-
-          for (const m of sortedMembers) {
-            const mIdStr = m.customerId?.toString();
-            if (!mIdStr || mIdStr === customer._id.toString()) continue;
-            const targetCust = custMap.get(mIdStr);
-            if (!targetCust) continue;
-
-            const relRecord = relMap.get(mIdStr);
-            const relation = relRecord?.relationship || "Other";
-            const memberObj = {
-              customerId: targetCust._id,
-              _id: targetCust._id,
-              name: targetCust.name,
-              customerCode: targetCust.customerCode,
-              mobile: targetCust.mobile,
-              gender: targetCust.gender || null,
-              relation,
-              isSelf: false,
-            };
-            familyMembers.push(memberObj);
-            familyMemberMap.set(mIdStr, memberObj);
-          }
-        }
-      }
-    } catch (err) {
-      console.warn("Failed to load family members for customer sales:", err.message);
-    }
-  }
-
-  // Determine query targets based on memberId filter & includeFamily flag
-  if (memberId && mongoose.Types.ObjectId.isValid(memberId)) {
-    targetCustomerIds = [memberId];
-  } else if (includeFamily && familyMembers.length > 1) {
-    targetCustomerIds = familyMembers.map((m) => m.customerId);
-  } else {
-    targetCustomerIds = [customerId];
-  }
+  const resolvedBranchId = branchId || options.branchId || null;
 
   const result = await invoiceRepository.getInvoicesByCustomerId(
     targetCustomerIds,
-    companyId,
-    workspaceId,
-    { branchId },
+    effectiveCompanyId,
+    effectiveWorkspaceId,
+    { branchId: resolvedBranchId, search },
     { page, limit }
   );
 
   // Auto-enrich any items missing expiry dates by querying Batches
-  await enrichInvoiceItemsWithBatchExpiry(result.sales, workspaceId);
+  await enrichInvoiceItemsWithBatchExpiry(result.sales, effectiveWorkspaceId);
 
   const enrichedSales = (result.sales || []).map((inv) => {
     const custIdStr = (inv.customerId?._id || inv.customerId)?.toString();
@@ -2284,13 +2198,18 @@ const getCustomerSales = async (
       _id: inv._id,
       invoiceNo: inv.invoiceNo,
       date: inv.date,
+      createdAt: inv.createdAt || inv.date,
       billingMode: inv.billingMode,
       subtotal: inv.subtotal,
       discount: inv.discount,
       tax: inv.tax,
       grandTotal: inv.grandTotal,
       paymentMethod: inv.paymentMethod,
+      payments: Array.isArray(inv.payments) ? inv.payments : [],
       status: inv.status,
+      creditStatus: inv.creditStatus || "NA",
+      creditPaidAmount: Number(inv.creditPaidAmount || 0),
+      creditDueDate: inv.creditDueDate || null,
       returnInvoiceIds: inv.returnInvoiceIds || [],
       returnInvoices: inv.returnInvoices || [],
       returnStatus: inv.returnStatus || "NONE",

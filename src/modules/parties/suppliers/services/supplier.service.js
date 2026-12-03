@@ -6,6 +6,7 @@ import branchRepository from "../../../organization/branches/repositories/branch
 import { SUPPLIER_STATUS } from "../constants/supplier.constant.js";
 import ledgerService from "../../../finance/ledger/services/ledger.service.js";
 import ledgerRepository from "../../../finance/ledger/repositories/ledger.repository.js";
+import accountBalanceRepository from "../../../finance/account-balances/repositories/accountBalance.repository.js";
 import purchaseBillRepository from "../../../catalog/purchase-bills/repositories/purchaseBill.repository.js";
 import Ledger from "../../../finance/ledger/models/ledger.model.js";
 import * as xlsx from "xlsx";
@@ -100,6 +101,7 @@ const createSupplier = async (workspaceId, companyId, userId, payload) => {
     isSystemAccount: false,
     createdBy: userId,
   });
+  await accountBalanceRepository.ensureInitialAccountBalances([ledgerAccount]);
 
   const supplier = await supplierRepository.createSupplier({
     workspaceId,
@@ -225,6 +227,7 @@ export const ensureSupplierLedgerAccount = async (
       isSystemAccount: false,
       createdBy: userId,
     });
+    await accountBalanceRepository.ensureInitialAccountBalances([account]);
   }
 
   supplier.ledgerAccountId = account._id;
@@ -881,8 +884,12 @@ const confirmImport = async (workspaceId, companyId, userId, suppliersData) => {
       for (let i = 0; i < accountsToInsert.length; i += BATCH_SIZE) {
         const batch = accountsToInsert.slice(i, i + BATCH_SIZE);
         try {
-          await Account.insertMany(batch, { ordered: false });
+          const insertedAccounts = await Account.insertMany(batch, { ordered: false });
+          await accountBalanceRepository.ensureInitialAccountBalances(insertedAccounts);
         } catch (err) {
+          if (Array.isArray(err?.insertedDocs) && err.insertedDocs.length > 0) {
+            await accountBalanceRepository.ensureInitialAccountBalances(err.insertedDocs);
+          }
           console.warn("Some accounts failed to insert during bulk import batch:", err.message);
         }
       }

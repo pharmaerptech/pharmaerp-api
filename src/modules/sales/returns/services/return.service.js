@@ -27,6 +27,7 @@ import cashTransactionService from "../../../finance/treasury/cash-management/ca
 import Branch from "../../../organization/branches/models/branch.model.js";
 import { decomposeCashAmount } from "../../../parties/customers/services/customerAdvance.service.js";
 import PurchaseReturn from "../../../catalog/purchase-returns/models/purchaseReturn.model.js";
+import { resolveCustomerHistoryScope } from "../../../parties/customers/helpers/customerHistoryScope.js";
 
 /**
  * Restock inventory for returned items (increment Batch & ProductFacility quantities)
@@ -2039,11 +2040,12 @@ const getReturnById = async (returnId, companyId, workspaceId) => {
 
   if (!returnDoc) {
     const isObjectId = mongoose.Types.ObjectId.isValid(returnId);
+    const hasCompany = Boolean(companyId && mongoose.Types.ObjectId.isValid(companyId));
     const legacyQuery = {
-      companyId: new mongoose.Types.ObjectId(companyId),
       workspaceId: new mongoose.Types.ObjectId(workspaceId),
       isReturn: true,
       isDeleted: false,
+      ...(hasCompany ? { companyId: new mongoose.Types.ObjectId(companyId) } : {}),
       ...(isObjectId
         ? { $or: [{ _id: new mongoose.Types.ObjectId(returnId) }, { invoiceNo: returnId }] }
         : { invoiceNo: returnId }),
@@ -2054,13 +2056,14 @@ const getReturnById = async (returnId, companyId, workspaceId) => {
         "customerId",
         "name mobile phone customerCode gstNumber billingAddress advanceBalance creditLimit"
       )
+      .populate("branchId", "name branchCode")
       .populate("doctorId", "name doctorCode specialty")
       .populate("shiftId", "shiftNo shiftNumber openedAt status")
       .lean();
   }
 
   // If still not found, check if it's an incoming Inter-Company PurchaseReturn
-  if (!returnDoc) {
+  if (!returnDoc && companyId && mongoose.Types.ObjectId.isValid(companyId)) {
     try {
       const isObjectId = mongoose.Types.ObjectId.isValid(returnId);
       const prQuery = {
@@ -2742,10 +2745,119 @@ const approveSalesReturn = async (returnId, { note = "" } = {}, user, companyId,
   }
 };
 
+/**
+ * Get paginated return history for a specific customer (and optionally linked family members).
+ */
+const getCustomerReturns = async (
+  customerId,
+  companyId,
+  workspaceId,
+  options = {}
+) => {
+  const { page = 1, limit = 15, memberId = null, includeFamily, search = "", branchId = null } = options;
+
+  const {
+    customer,
+    effectiveCompanyId,
+    effectiveWorkspaceId,
+    familyMembers,
+    familyMemberMap,
+    targetCustomerIds,
+  } = await resolveCustomerHistoryScope({
+    customerId,
+    companyId,
+    workspaceId,
+    memberId,
+    includeFamily,
+    defaultIncludeFamily: false,
+  });
+
+  const result = await salesReturnRepository.getReturnsByCustomerId(
+    targetCustomerIds,
+    effectiveCompanyId,
+    effectiveWorkspaceId,
+    { branchId, search },
+    { page, limit }
+  );
+
+  const enrichedReturns = (result.returns || []).map((ret) => {
+    const custIdStr = (ret.customerId?._id || ret.customerId)?.toString();
+    const memberInfo = familyMemberMap.get(custIdStr);
+    const returnNo = ret.returnNo || ret.invoiceNo || "RET-MEMO";
+
+    let origNo = ret.originalInvoiceNo || ret.originalInvoiceId?.invoiceNo || null;
+    if (!origNo || origNo === returnNo || origNo.startsWith("RET-")) {
+      const itOrig = Array.isArray(ret.items)
+        ? ret.items.find((it) => it.originalInvoiceNo && !it.originalInvoiceNo.startsWith("RET-"))
+        : null;
+      if (itOrig) origNo = itOrig.originalInvoiceNo;
+    }
+
+    const items = (ret.items || []).map((item) => ({
+      id: item.id || item._id || item.productId,
+      productId: item.productId || item._id,
+      name: item.name || item.productName || "Product",
+      batch: item.batch || item.batchNo || "",
+      batchNo: item.batchNo || item.batch || "",
+      expiry: item.expiry || item.expiryDate || "—",
+      qty: Number(item.qty || item.returnQty || 1),
+      rate: Number(item.rate ?? item.price ?? 0),
+      amount: Number(item.amount ?? item.total ?? (Number(item.qty || item.returnQty || 1) * Number(item.rate ?? item.price ?? 0))),
+    }));
+
+    return {
+      _id: ret._id,
+      returnNo,
+      invoiceNo: ret.invoiceNo || returnNo,
+      debitNoteNo: ret.debitNoteNo || null,
+      originalInvoiceId: ret.originalInvoiceId?._id || ret.originalInvoiceId || null,
+      originalInvoiceNo: origNo || "—",
+      date: ret.date || ret.createdAt,
+      createdAt: ret.createdAt || ret.date,
+      billingMode: ret.billingMode || "B2C",
+      subtotal: Number(ret.subtotal || 0),
+      discount: Number(ret.discount || 0),
+      tax: Number(ret.tax || 0),
+      grandTotal: Math.abs(Number(ret.grandTotal || ret.returnAmount || 0)),
+      returnAmount: Math.abs(Number(ret.returnAmount || ret.grandTotal || 0)),
+      returnType: ret.returnType || "cash_refund",
+      paymentMethod: ret.paymentMethod || ret.refundMethod || "Cash",
+      refundMethod: ret.refundMethod || ret.paymentMethod || "Cash",
+      payments: Array.isArray(ret.payments) ? ret.payments : [],
+      status: ret.status || "Completed",
+      isApproved: Boolean(ret.isApproved),
+      creditNoteNo: ret.creditNoteNo || null,
+      creditNoteId: ret.creditNoteId || null,
+      customerId: ret.customerId,
+      branchId: ret.branchId?._id || ret.branchId || null,
+      branchName: ret.branchId?.name || null,
+      branchCode: ret.branchId?.branchCode || null,
+      memberName: memberInfo?.name || ret.customerId?.name || "",
+      memberRelation:
+        memberInfo?.relation || (custIdStr === customer._id.toString() ? "Self" : "Customer"),
+      isSelf: memberInfo?.isSelf ?? (custIdStr === customer._id.toString()),
+      items,
+    };
+  });
+
+  return {
+    data: enrichedReturns,
+    familyMembers,
+    selectedMemberId: memberId || null,
+    meta: {
+      total: result.total,
+      page: result.page,
+      limit: result.limit,
+      totalReturnAmount: result.totalReturnAmount,
+    },
+  };
+};
+
 export default {
   recordCustomerReturn,
   getNextReturnNumber,
   getAllCustomerReturns,
+  getCustomerReturns,
   getReturnById,
   projectPurchaseReturnToSalesReturn,
   ingestFreshStockToStore,

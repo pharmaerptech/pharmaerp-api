@@ -6,6 +6,7 @@ import customerService from "../services/customer.service.js";
 import b2cCustomerImportService from "../services/b2cCustomerImport.service.js";
 import customerAdvanceService from "../services/customerAdvance.service.js";
 import invoiceService from "../../../sales/invoices/services/invoice.service.js";
+import returnService from "../../../sales/returns/services/return.service.js";
 
 export const getWalkInCustomer = asyncHandler(async (req, res) => {
   const customer = await customerService.getWalkInCustomer(
@@ -148,13 +149,26 @@ export const getCustomerSales = asyncHandler(async (req, res) => {
     req.params.customerId,
     req.companyId,
     req.workspaceId,
-    null,
+    req.query.branchId || null,
     req.query
   );
 
   return res
     .status(200)
     .json(new ApiResponse(200, "Customer sales fetched successfully", salesResult));
+});
+
+export const getCustomerReturns = asyncHandler(async (req, res) => {
+  const returnsResult = await returnService.getCustomerReturns(
+    req.params.customerId,
+    req.companyId,
+    req.workspaceId,
+    req.query
+  );
+
+  return res
+    .status(200)
+    .json(new ApiResponse(200, "Customer returns fetched successfully", returnsResult));
 });
 
 export const previewImport = asyncHandler(async (req, res) => {

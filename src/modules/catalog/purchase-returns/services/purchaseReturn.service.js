@@ -21,6 +21,7 @@ import JournalVoucher from "../../../finance/journal-vouchers/models/journalVouc
 import Ledger from "../../../finance/ledger/models/ledger.model.js";
 import { ensureSupplierLedgerAccount } from "../../../parties/suppliers/services/supplier.service.js";
 import Account from "../../../finance/chart-of-accounts/models/account.model.js";
+import accountBalanceRepository from "../../../finance/account-balances/repositories/accountBalance.repository.js";
 import CreditNote from "../../../sales/credit-notes/models/creditNote.model.js";
 import { CREDIT_NOTE_SOURCE, CREDIT_NOTE_STATUS } from "../../../sales/credit-notes/constants/creditNote.constant.js";
 import { VOUCHER_TYPE } from "../../../finance/journal-vouchers/constants/voucherType.constant.js";
@@ -2291,6 +2292,7 @@ export const ensurePurchaseAccounts = async (workspaceId, companyId, userId = nu
       isSystemAccount: true,
       createdBy: userId,
     });
+    await accountBalanceRepository.ensureInitialAccountBalances([cogsAccount]);
   }
 
   let taxAccount =
@@ -2352,6 +2354,7 @@ export const ensurePurchaseAccounts = async (workspaceId, companyId, userId = nu
       isSystemAccount: true,
       createdBy: userId,
     });
+    await accountBalanceRepository.ensureInitialAccountBalances([taxAccount]);
   }
 
   return { cogsAccount, taxAccount };
@@ -2608,6 +2611,7 @@ export const syncInterCompanyDestinationLedger = async (returnDoc, userId = null
         accountCategory: "CUSTOMER",
         status: "active",
       });
+      await accountBalanceRepository.ensureInitialAccountBalances([acc]);
       customerAccountId = acc._id;
       customer.ledgerAccountId = acc._id;
       await customer.save();
@@ -2665,6 +2669,7 @@ export const syncInterCompanyDestinationLedger = async (returnDoc, userId = null
         accountCategory: "SALES",
         status: "active",
       });
+      await accountBalanceRepository.ensureInitialAccountBalances([revenueAccount]);
     }
 
     let taxAccount =

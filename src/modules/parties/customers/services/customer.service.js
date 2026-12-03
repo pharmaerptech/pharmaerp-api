@@ -16,6 +16,7 @@ import Batch from "../../../catalog/products/models/batch.model.js";
 import ProductFacility from "../../../catalog/products/models/productFacility.model.js";
 import accountRepository from "../../../finance/chart-of-accounts/repositories/account.repository.js";
 import accountGroupRepository from "../../../finance/chart-of-accounts/repositories/accountGroup.repository.js";
+import accountBalanceRepository from "../../../finance/account-balances/repositories/accountBalance.repository.js";
 import openingBalanceService from "../../../finance/opening-balances/services/openingBalance.service.js";
 import ledgerService from "../../../finance/ledger/services/ledger.service.js";
 import customerAdvanceService from "./customerAdvance.service.js";
@@ -1529,8 +1530,12 @@ const confirmImport = async (workspaceId, companyId, userId, customersData, impo
       for (let i = 0; i < accountsToInsert.length; i += BATCH_SIZE) {
         const batch = accountsToInsert.slice(i, i + BATCH_SIZE);
         try {
-          await Account.insertMany(batch, { ordered: false });
+          const insertedAccounts = await Account.insertMany(batch, { ordered: false });
+          await accountBalanceRepository.ensureInitialAccountBalances(insertedAccounts);
         } catch (err) {
+          if (Array.isArray(err?.insertedDocs) && err.insertedDocs.length > 0) {
+            await accountBalanceRepository.ensureInitialAccountBalances(err.insertedDocs);
+          }
           console.warn("Some accounts failed to insert during bulk import batch:", err.message);
         }
       }
