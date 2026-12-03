@@ -10,6 +10,7 @@ import {
 import SharedContactGroup from "../models/sharedContactGroup.model.js";
 import CustomerRelationship, { CONFIRMATION_STATUS } from "../models/customerRelationship.model.js";
 import Customer from "../models/customer.model.js";
+import accountBalanceRepository from "../../../finance/account-balances/repositories/accountBalance.repository.js";
 
 export const ROW_STATUS = {
   VALID_CANDIDATE: "VALID_CANDIDATE",
@@ -642,8 +643,12 @@ export const executeB2CImport = async (
 
     if (accountsToInsert.length > 0) {
       try {
-        await Account.insertMany(accountsToInsert, { ordered: false });
+        const insertedAccounts = await Account.insertMany(accountsToInsert, { ordered: false });
+        await accountBalanceRepository.ensureInitialAccountBalances(insertedAccounts);
       } catch (accErr) {
+        if (Array.isArray(accErr?.insertedDocs) && accErr.insertedDocs.length > 0) {
+          await accountBalanceRepository.ensureInitialAccountBalances(accErr.insertedDocs);
+        }
         console.warn("Some accounts failed to insert during B2C import:", accErr.message);
       }
     }

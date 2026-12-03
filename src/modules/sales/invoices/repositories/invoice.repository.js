@@ -43,9 +43,11 @@ const formatPaymentQr = (doc) => {
 const getInvoiceById = async (invoiceId, companyId, workspaceId, session = null) => {
   const isObjectId = mongoose.Types.ObjectId.isValid(invoiceId);
   const query = {
-    companyId: new mongoose.Types.ObjectId(companyId),
     workspaceId: new mongoose.Types.ObjectId(workspaceId),
     isDeleted: false,
+    ...(companyId && mongoose.Types.ObjectId.isValid(companyId)
+      ? { companyId: new mongoose.Types.ObjectId(companyId) }
+      : {}),
     ...(isObjectId
       ? { $or: [{ _id: new mongoose.Types.ObjectId(invoiceId) }, { invoiceNo: invoiceId }] }
       : { invoiceNo: invoiceId }),
@@ -53,6 +55,7 @@ const getInvoiceById = async (invoiceId, companyId, workspaceId, session = null)
 
   const queryBuilder = SalesInvoice.findOne(query)
     .populate("customerId", "name mobile alternateMobile phone contactNumber contact customerCode customerType gstNumber panNumber billingAddress creditLimit creditDays advanceBalance creditOutstanding")
+    .populate("branchId", "name branchCode")
     .populate("doctorId", "name doctorCode qualification specialty mobile phone clinicHospitalName")
     .populate("shiftId", "status shiftNo shiftName shiftNumber openPeriod openedAt closedAt branchId")
     .populate({
@@ -201,10 +204,14 @@ const getInvoicesByCustomerId = async (customerId, companyId, workspaceId, filte
   const skip = (page - 1) * limit;
 
   const query = {
-    companyId: new mongoose.Types.ObjectId(companyId),
     workspaceId: new mongoose.Types.ObjectId(workspaceId),
     isDeleted: false,
+    isReturn: { $ne: true },
   };
+
+  if (companyId && mongoose.Types.ObjectId.isValid(companyId)) {
+    query.companyId = new mongoose.Types.ObjectId(companyId);
+  }
 
   if (Array.isArray(customerId)) {
     query.customerId = { $in: customerId.map((id) => new mongoose.Types.ObjectId(id)) };
@@ -216,12 +223,19 @@ const getInvoicesByCustomerId = async (customerId, companyId, workspaceId, filte
     query.branchId = new mongoose.Types.ObjectId(filters.branchId);
   }
 
+  if (filters.search && String(filters.search).trim()) {
+    const escaped = String(filters.search)
+      .trim()
+      .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    query.invoiceNo = new RegExp(escaped, "i");
+  }
+
   const [invoices, total, aggregate] = await Promise.all([
     SalesInvoice.find(query)
-      .select("invoiceNo date billingMode subtotal discount tax grandTotal paymentMethod status items customerId branchId createdAt returnInvoiceIds returnInvoices returnStatus isReturned totalReturnedAmount isFullyReturned")
+      .select("invoiceNo date billingMode subtotal discount tax grandTotal paymentMethod payments status creditStatus creditPaidAmount creditDueDate items customerId branchId createdAt returnInvoiceIds returnInvoices returnStatus isReturned totalReturnedAmount isFullyReturned")
       .populate("customerId", "name mobile customerCode gender")
       .populate("branchId", "name branchCode")
-      .sort({ date: -1 })
+      .sort({ date: -1, createdAt: -1 })
       .skip(skip)
       .limit(limit)
       .lean(),

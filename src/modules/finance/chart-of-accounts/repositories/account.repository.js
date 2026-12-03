@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import Account from "../models/account.model.js";
 import { ACCOUNT_STATUS } from "../constants/account.constant.js";
+import accountBalanceRepository from "../../account-balances/repositories/accountBalance.repository.js";
 
 const findAccountById = async (accountId, options = {}) => {
   if (!mongoose.Types.ObjectId.isValid(accountId)) {
@@ -64,8 +65,12 @@ const findAccountByName = async (companyId, accountName, options = {}) => {
 };
 
 const createAccount = async (payload, options = {}) => {
+  const session = options.session || null;
   const [account] = await Account.create([payload], {
-    session: options.session || null,
+    session,
+  });
+  await accountBalanceRepository.ensureInitialAccountBalances([account], {
+    session,
   });
   return account;
 };

@@ -1,5 +1,6 @@
 import AccountGroup from "../models/accountGroup.model.js";
 import Account from "../models/account.model.js";
+import accountBalanceRepository from "../../account-balances/repositories/accountBalance.repository.js";
 import { DEFAULT_GROUPS, DEFAULT_ACCOUNTS } from "../constants/defaultCOATemplate.constant.js";
 
 const seedCompanyChartOfAccounts = async (workspaceId, companyId, userId, options = {}) => {
@@ -78,7 +79,12 @@ const seedCompanyChartOfAccounts = async (workspaceId, companyId, userId, option
     };
   });
 
-  await Account.insertMany(accountsPayload, { session });
+  const insertedAccounts = await Account.insertMany(accountsPayload, { session });
+  if (Array.isArray(insertedAccounts) && insertedAccounts.length > 0) {
+    await accountBalanceRepository.ensureInitialAccountBalances(insertedAccounts, {
+      session,
+    });
+  }
 };
 
 export default {

@@ -1,6 +1,8 @@
+import mongoose from "mongoose";
 import ApiError from "../../../../utils/ApiError.js";
 import accountRepository from "../repositories/account.repository.js";
 import accountGroupRepository from "../repositories/accountGroup.repository.js";
+import openingBalanceService from "../../opening-balances/services/openingBalance.service.js";
 import { ACCOUNT_STATUS } from "../constants/account.constant.js";
 
 import Customer from "../../../parties/customers/models/customer.model.js";
@@ -12,8 +14,8 @@ const createAccount = async (workspaceId, companyId, userId, payload) => {
     accountName,
     accountGroupId,
     accountCategory,
-    openingBalance,
-    openingBalanceType,
+    openingBalance = 0,
+    openingBalanceType = "dr",
     status,
   } = payload;
 
@@ -29,7 +31,6 @@ const createAccount = async (workspaceId, companyId, userId, payload) => {
     );
   }
 
-
   // Validate parent account group
   const group = await accountGroupRepository.findGroupByIdCompanyAndWorkspace(
     accountGroupId,
@@ -42,23 +43,51 @@ const createAccount = async (workspaceId, companyId, userId, payload) => {
 
   // Resolve nature dynamically from parent group
   const accountNature = group.nature;
+  const numericOpening = Number(openingBalance) || 0;
 
-  const account = await accountRepository.createAccount({
-    workspaceId,
-    companyId,
-    accountCode,
-    accountName,
-    accountGroupId,
-    accountNature,
-    accountCategory,
-    openingBalance,
-    openingBalanceType,
-    status,
-    isSystemAccount: false,
-    createdBy: userId,
-  });
+  const session = await mongoose.startSession();
+  session.startTransaction();
 
-  return account.toSafeObject();
+  try {
+    const account = await accountRepository.createAccount(
+      {
+        workspaceId,
+        companyId,
+        accountCode,
+        accountName,
+        accountGroupId,
+        accountNature,
+        accountCategory,
+        openingBalance: numericOpening,
+        openingBalanceType,
+        status,
+        isSystemAccount: false,
+        createdBy: userId,
+      },
+      { session },
+    );
+
+    if (numericOpening > 0) {
+      await openingBalanceService.postOpeningBalanceJournal(
+        workspaceId,
+        companyId,
+        userId,
+        account._id,
+        numericOpening,
+        openingBalanceType || "dr",
+        { session },
+      );
+    }
+
+    await session.commitTransaction();
+    session.endSession();
+
+    return account.toSafeObject();
+  } catch (error) {
+    await session.abortTransaction();
+    session.endSession();
+    throw error;
+  }
 };
 
 const getAccounts = async (workspaceId, companyId, query = {}) => {

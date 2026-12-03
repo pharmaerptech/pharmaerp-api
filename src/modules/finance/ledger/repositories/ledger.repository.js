@@ -92,11 +92,22 @@ const getLedgerEntries = async (
     }
   }
 
+  if (filters.search && String(filters.search).trim()) {
+    const escaped = String(filters.search)
+      .trim()
+      .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const searchRegex = new RegExp(escaped, "i");
+    query.$or = [
+      { voucherNumber: searchRegex },
+      { narration: searchRegex },
+    ];
+  }
+
   // Branch isolation for Cash Accounts: STRICT whitelist approach
   if (filters.branchId) {
     const Account = mongoose.model("Account");
     const accountFilter = {
-      isActive: true,
+      isDeleted: false,
       accountCategory: "CASH",
     };
     if (query.companyId) {

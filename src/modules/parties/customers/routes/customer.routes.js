@@ -20,6 +20,7 @@ import {
   getCustomerOutstanding,
   getCustomerPayments,
   getCustomerSales,
+  getCustomerReturns,
   previewImport,
   confirmImport,
   importChunk,
@@ -50,6 +51,7 @@ import {
   addCustomerRelationshipSchema,
   updateCustomerRelationshipSchema,
   customerRelationshipParamsSchema,
+  getCustomerHistoryQuerySchema,
 } from "../validations/customer.validation.js";
 
 const router = Router();
@@ -141,7 +143,15 @@ router.get(
 router.get(
   "/:customerId/sales",
   validate(customerIdParamSchema, "params"),
+  validate(getCustomerHistoryQuerySchema, "query"),
   getCustomerSales,
+);
+
+router.get(
+  "/:customerId/returns",
+  validate(customerIdParamSchema, "params"),
+  validate(getCustomerHistoryQuerySchema, "query"),
+  getCustomerReturns,
 );
 
 // Advance & Credit APIs

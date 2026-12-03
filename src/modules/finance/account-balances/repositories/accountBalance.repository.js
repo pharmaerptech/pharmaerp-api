@@ -269,9 +269,57 @@ const getBalances = async (workspaceId, companyId, filters = {}, options = {}) =
   return { balances, total, page, limit, summary };
 };
 
+const resolveDefaultBalanceType = (account = {}) => {
+  if (account.openingBalanceType) {
+    return String(account.openingBalanceType).toLowerCase() === "cr" ? "cr" : "dr";
+  }
+  const nature = String(account.accountNature || "").toUpperCase();
+  return ["LIABILITY", "INCOME", "EQUITY"].includes(nature) ? "cr" : "dr";
+};
+
+const ensureInitialAccountBalances = async (accounts = [], options = {}) => {
+  const list = Array.isArray(accounts) ? accounts : [accounts];
+  const validAccounts = list.filter(
+    (acc) =>
+      acc &&
+      mongoose.Types.ObjectId.isValid(acc._id) &&
+      mongoose.Types.ObjectId.isValid(acc.workspaceId) &&
+      mongoose.Types.ObjectId.isValid(acc.companyId),
+  );
+
+  if (validAccounts.length === 0) {
+    return null;
+  }
+
+  const operations = validAccounts.map((acc) => ({
+    updateOne: {
+      filter: { accountId: acc._id },
+      update: {
+        $setOnInsert: {
+          workspaceId: acc.workspaceId,
+          companyId: acc.companyId,
+          accountId: acc._id,
+          debitTotal: 0,
+          creditTotal: 0,
+          balance: 0,
+          balanceType: resolveDefaultBalanceType(acc),
+          lastTransactionAt: null,
+        },
+      },
+      upsert: true,
+    },
+  }));
+
+  return AccountBalance.bulkWrite(operations, {
+    ordered: false,
+    session: options.session || undefined,
+  });
+};
+
 export default {
   findBalanceByAccountId,
   upsertBalance,
   accumulateBalance,
+  ensureInitialAccountBalances,
   getBalances,
 };

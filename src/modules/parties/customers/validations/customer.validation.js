@@ -273,3 +273,12 @@ export const customerRelationshipParamsSchema = Joi.object({
   targetCustomerId: objectId.required(),
 });
 
+export const getCustomerHistoryQuerySchema = Joi.object({
+  page: Joi.number().integer().min(1).default(1).optional(),
+  limit: Joi.number().integer().min(1).max(100).default(15).optional(),
+  search: Joi.string().trim().max(120).allow("", null).optional(),
+  branchId: objectId.allow("", null).optional(),
+  memberId: objectId.allow("", null).optional(),
+  includeFamily: Joi.boolean().optional(),
+});
+
