@@ -15,26 +15,42 @@ const findCustomerById = async (customerId, options = {}) => {
     .select(options.select || "");
 };
 
+const buildScopedCustomerFilter = (customerId, companyId, workspaceId) => {
+  if (
+    !mongoose.Types.ObjectId.isValid(customerId) ||
+    !mongoose.Types.ObjectId.isValid(workspaceId)
+  ) {
+    return null;
+  }
+
+  const filter = {
+    _id: customerId,
+    workspaceId,
+    isDeleted: false,
+  };
+
+  if (companyId !== undefined && companyId !== null && companyId !== "") {
+    if (!mongoose.Types.ObjectId.isValid(companyId)) {
+      return null;
+    }
+    filter.companyId = companyId;
+  }
+
+  return filter;
+};
+
 const findCustomerByIdCompanyAndWorkspace = async (
   customerId,
   companyId,
   workspaceId,
   options = {}
 ) => {
-  if (
-    !mongoose.Types.ObjectId.isValid(customerId) ||
-    !mongoose.Types.ObjectId.isValid(companyId) ||
-    !mongoose.Types.ObjectId.isValid(workspaceId)
-  ) {
+  const filter = buildScopedCustomerFilter(customerId, companyId, workspaceId);
+  if (!filter) {
     return null;
   }
 
-  return Customer.findOne({
-    _id: customerId,
-    companyId,
-    workspaceId,
-    isDeleted: false,
-  })
+  return Customer.findOne(filter)
     .populate("branchId", "name")
     .select(options.select || "");
 };
@@ -273,21 +289,13 @@ const getCustomers = async (workspaceId, companyId, filters = {}, options = {}) 
 };
 
 const deleteCustomerById = async (customerId, companyId, workspaceId, deletedBy) => {
-  if (
-    !mongoose.Types.ObjectId.isValid(customerId) ||
-    !mongoose.Types.ObjectId.isValid(companyId) ||
-    !mongoose.Types.ObjectId.isValid(workspaceId)
-  ) {
+  const filter = buildScopedCustomerFilter(customerId, companyId, workspaceId);
+  if (!filter) {
     return null;
   }
 
   return Customer.findOneAndUpdate(
-    {
-      _id: customerId,
-      companyId,
-      workspaceId,
-      isDeleted: false,
-    },
+    filter,
     {
       isDeleted: true,
       status: CUSTOMER_STATUS.INACTIVE,
