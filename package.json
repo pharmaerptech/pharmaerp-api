@@ -11,7 +11,8 @@
     "lint": "eslint .",
     "seed:platform-user": "node scripts/seedPlatformUser.js",
     "seed:free-plan": "node scripts/seedFreePlan.js",
-    "db:drop-account-name-index": "node src/scripts/drop-account-name-index.js"
+    "db:drop-account-name-index": "node src/scripts/drop-account-name-index.js",
+    "db:sync-company-indexes": "node src/scripts/sync-company-unique-indexes.js"
   },
   "keywords": [
     "node",
