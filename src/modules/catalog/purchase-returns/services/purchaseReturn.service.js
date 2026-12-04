@@ -895,9 +895,22 @@ const getEligibleBatchesForReturn = async (
           ? Number((taxableAmount / totalInflowQty).toFixed(2))
           : Number(batch.rate || product.pts || 0);
 
-      const gstPct = Number(
-        inflowItem?.gst || product.hsnTaxpercent || 0
-      );
+      const billRate =
+        inflowItem && Number(inflowItem.rate || 0) > 0
+          ? Number(inflowItem.rate)
+          : effectiveRate;
+
+      const schemeDiscountPct =
+        inflowItem?.schPct !== undefined && inflowItem?.schPct !== null
+          ? Number(inflowItem.schPct)
+          : Number(batch.schemeDiscountPercent || 0);
+
+      const discountPct = Number(inflowItem?.disc || 0);
+
+      const gstPct =
+        inflowItem?.gst !== undefined && inflowItem?.gst !== null
+          ? Number(inflowItem.gst)
+          : Number(product.hsnTaxpercent || 0);
 
       // Compute already returned qty for this bill & batch
       let alreadyReturnedQty = 0;
@@ -952,7 +965,10 @@ const getEligibleBatchesForReturn = async (
         originalBatchNo: batch.originalBatchNo || stripBatchTags(batch.batchNo),
         expiry: batch.expiryDate || "",
         mrp: batch.mrp || product.mrp || 0,
-        rate: effectiveRate,
+        rate: billRate,
+        effectiveRate,
+        schemeDiscountPct,
+        discountPct,
         gstPct,
         availableShelfStock,
         availableScrapStock,
@@ -1060,10 +1076,15 @@ export const syncCreditNoteDocument = async (returnDoc, creditNoteNoToSet) => {
           batch: it.batchNo,
           expiry: it.expiry || "",
           expiryDate: it.expiry || "",
+          purchaseBillNo: it.purchaseBillNo || "",
+          sourceBin: it.sourceBin || "",
           qty: it.returnQty,
           quantity: it.returnQty,
           rate: it.rate,
           unitPrice: it.rate,
+          schemeDiscountPct: Number(it.schemeDiscountPct || 0),
+          discountPct: Number(it.discountPct || 0),
+          conditionDiscountPct: Number(it.conditionDiscountPct || 0),
           taxableAmount: it.taxableAmount,
           gstPct: it.gstPct,
           gstRate: it.gstPct,
@@ -1196,7 +1217,9 @@ const createPurchaseReturn = async (
       sourceBin = "SELLABLE",
       returnQty,
       rate,
+      schemeDiscountPct = 0,
       discountPct = 0,
+      conditionDiscountPct = 0,
       gstPct = 0,
     } = item;
 
@@ -1206,10 +1229,15 @@ const createPurchaseReturn = async (
     }
 
     const itemRate = Number(rate || 0);
+    const schPct = Number(schemeDiscountPct || 0);
     const disc = Number(discountPct || 0);
+    const condDisc = Number(conditionDiscountPct || 0);
     const lineGross = qty * itemRate;
-    const lineDiscount = lineGross * (disc / 100);
-    const lineTaxable = Number((lineGross - lineDiscount).toFixed(2));
+    const afterScheme = lineGross - lineGross * (schPct / 100);
+    const afterTradeDisc = afterScheme - afterScheme * (disc / 100);
+    const lineTaxable = Number(
+      Math.max(0, afterTradeDisc - afterTradeDisc * (condDisc / 100)).toFixed(2)
+    );
 
     const taxRate = Number(gstPct || 0);
     const lineTax = Number(((lineTaxable * taxRate) / 100).toFixed(2));
@@ -1261,7 +1289,9 @@ const createPurchaseReturn = async (
       subSupplierGst: item.subSupplierGst || "",
       returnQty: qty,
       rate: itemRate,
+      schemeDiscountPct: schPct,
       discountPct: disc,
+      conditionDiscountPct: condDisc,
       taxableAmount: lineTaxable,
       gstPct: taxRate,
       cgstAmt,
@@ -1670,111 +1700,14 @@ const createPurchaseReturn = async (
     session.endSession();
   }
 
-  // 7. Post Journal Voucher (Outside transaction to preserve ledger independent isolation)
-  try {
-    const { cogsAccount, taxAccount } = await ensurePurchaseAccounts(workspaceId, companyId, userId);
-
-    let supplierAccountId = null;
-    if (!isInterBranch && supplier) {
-      try {
-        supplierAccountId = await ensureSupplierLedgerAccount(
-          supplier,
-          companyId,
-          workspaceId,
-          userId
-        );
-      } catch (e) {
-        console.warn("Failed to auto-resolve supplier ledger account on return creation:", e?.message);
-      }
+  // 7. Defer financial ledger posting until supplier approves the return (Approve Return).
+  // Materialize Credit Note collection document if creditNoteNo is present (unapproved until supplier approval).
+  if (creditNoteNo) {
+    try {
+      await syncCreditNoteDocument(createdReturn, creditNoteNo);
+    } catch (cnErr) {
+      console.warn("Failed to sync CreditNote collection on return creation:", cnErr?.message);
     }
-
-    const refDocNo = creditNoteNo || debitNoteNo || returnNo;
-    const isCN = Boolean(creditNoteNo || isCreditNote);
-
-    if (!isInterBranch && supplierAccountId && cogsAccount) {
-      const lines = [
-        {
-          accountId: supplierAccountId.toString(),
-          debit: grandTotal,
-          credit: 0,
-          narration: isCN
-            ? `Credit Note #${refDocNo} to ${supplier.businessName || supplier.name || "Supplier"}`
-            : `Debit Note #${refDocNo} to ${supplier.businessName || supplier.name || "Supplier"}`,
-        },
-        {
-          accountId: cogsAccount._id.toString(),
-          debit: 0,
-          credit: taxableSubtotal,
-          narration: `Purchase Return reversal for #${refDocNo}`,
-        },
-      ];
-
-      if (taxAccount && totalGst > 0) {
-        lines.push({
-          accountId: taxAccount._id.toString(),
-          debit: 0,
-          credit: totalGst,
-          narration: `ITC Reversal for #${refDocNo}`,
-        });
-      }
-
-      // Small rounding adjustment
-      const totDebit = lines.reduce((acc, l) => acc + l.debit, 0);
-      const totCredit = lines.reduce((acc, l) => acc + l.credit, 0);
-      if (Math.abs(totDebit - totCredit) > 0.0001) {
-        lines[1].credit += totDebit - totCredit;
-      }
-
-      const jv = await journalVoucherService.createJournalVoucher(
-        workspaceId,
-        companyId,
-        resolvedUserId,
-        {
-          lines,
-          voucherDate: createdReturn.returnDate,
-          voucherType: VOUCHER_TYPE.PURCHASE_RETURN,
-          referenceNumber: refDocNo,
-          narration: isCN
-            ? `Purchase Return Credit Note: ${refDocNo} (${returnNo})`
-            : `Purchase Return / Debit Note: ${refDocNo} (${returnNo})`,
-          status: VOUCHER_STATUS.POSTED,
-        }
-      );
-
-      if (jv && jv._id) {
-        try {
-          await journalPostingService.postJournalVoucher(
-            jv._id,
-            companyId,
-            workspaceId,
-            resolvedUserId
-          );
-        } catch (postErr) {
-          console.warn("Failed to post JV immediately upon purchase return creation:", postErr?.message);
-        }
-
-        await purchaseReturnRepository.updatePurchaseReturn(
-          createdReturn._id,
-          companyId,
-          workspaceId,
-          { journalVoucherId: jv._id }
-        );
-      }
-    }
-
-    // Materialize Credit Note collection document if creditNoteNo is present
-    if (creditNoteNo) {
-      try {
-        await syncCreditNoteDocument(createdReturn, creditNoteNo);
-      } catch (cnErr) {
-        console.warn("Failed to sync CreditNote collection on return creation:", cnErr?.message);
-      }
-    }
-  } catch (jvErr) {
-    console.error(
-      "Failed to auto-create journal voucher for purchase return:",
-      jvErr
-    );
   }
 
   // 8. Post GSTR-2 Debit Note Entry in GstLedger
@@ -1871,14 +1804,27 @@ const getPurchaseReturns = async (
     }
   }
 
-  if (filters.search) {
-    const searchRegex = { $regex: filters.search.trim(), $options: "i" };
+  if (filters.search && filters.search.trim()) {
+    const safeSearch = escapeRegex(filters.search.trim());
+    const searchRegex = { $regex: safeSearch, $options: "i" };
+    const matchedSuppliers = await Supplier.find({
+      workspaceId: new mongoose.Types.ObjectId(workspaceId),
+      businessName: searchRegex,
+    })
+      .select("_id")
+      .lean();
+    const matchedSupplierIds = matchedSuppliers.map((s) => s._id);
+
     query.$or = [
       { returnNo: searchRegex },
       { debitNoteNo: searchRegex },
       { creditNoteNo: searchRegex },
       { reason: searchRegex },
+      { "items.productName": searchRegex },
     ];
+    if (matchedSupplierIds.length > 0) {
+      query.$or.push({ supplierId: { $in: matchedSupplierIds } });
+    }
   }
 
   return purchaseReturnRepository.findPurchaseReturns(query, pagination);
@@ -2262,13 +2208,6 @@ const dispatchReturnBox = async (
     console.error("Failed to sync CreditNote document on dispatch:", cnSyncErr);
   }
 
-  // Ensure Supplier Ledger is updated and synchronized with Credit Note
-  try {
-    await syncPurchaseReturnLedger(updated, creditNoteNoToSet, userId);
-  } catch (ledgerSyncErr) {
-    console.error("Failed to sync supplier ledger on return dispatch:", ledgerSyncErr);
-  }
-
   return updated;
 };
 
@@ -2579,6 +2518,57 @@ export const syncInterCompanyDestinationLedger = async (returnDoc, userId = null
   const taxableSubtotal = returnDoc.taxableSubtotal || 0;
   const totalGst = returnDoc.totalGst || 0;
   const refDocNo = returnDoc.creditNoteNo || returnDoc.debitNoteNo || returnDoc.returnNo;
+  const destVoucherType = VOUCHER_TYPE.SALES_RETURN || "CREDIT_NOTE";
+
+  // Idempotency guard: if a destination JV already exists, ensure it is posted and return early
+  const existingDestJvId = returnDoc.destinationJournalVoucherId?._id || returnDoc.destinationJournalVoucherId;
+  if (existingDestJvId) {
+    try {
+      const existingLedgerCount = await Ledger.countDocuments({ voucherId: existingDestJvId });
+      if (existingLedgerCount > 0) {
+        return existingDestJvId;
+      }
+      await journalPostingService.postJournalVoucher(
+        existingDestJvId,
+        destCompanyId,
+        workspaceId,
+        userId || returnDoc.createdBy
+      );
+      return existingDestJvId;
+    } catch (err) {
+      console.warn("Failed to verify existing destination JV for inter-company return:", err?.message);
+    }
+  }
+
+  try {
+    const existingDestJv = await JournalVoucher.findOne({
+      workspaceId,
+      companyId: destCompanyId,
+      voucherType: destVoucherType,
+      referenceNumber: refDocNo,
+      status: { $ne: VOUCHER_STATUS.CANCELLED },
+    })
+      .select("_id")
+      .lean();
+
+    if (existingDestJv?._id) {
+      const ledgerCount = await Ledger.countDocuments({ voucherId: existingDestJv._id });
+      if (ledgerCount === 0) {
+        await journalPostingService.postJournalVoucher(
+          existingDestJv._id,
+          destCompanyId,
+          workspaceId,
+          userId || returnDoc.createdBy
+        );
+      }
+      await PurchaseReturn.findByIdAndUpdate(returnDoc._id, {
+        $set: { destinationJournalVoucherId: existingDestJv._id },
+      });
+      return existingDestJv._id;
+    }
+  } catch (lookupErr) {
+    console.warn("Failed to check existing destination JV:", lookupErr?.message);
+  }
 
   try {
     const AccountGroup = mongoose.model("AccountGroup");
@@ -2763,7 +2753,7 @@ export const syncInterCompanyDestinationLedger = async (returnDoc, userId = null
         {
           lines,
           voucherDate: returnDoc.creditNoteDate || returnDoc.returnDate || new Date(),
-          voucherType: VOUCHER_TYPE.SALES_RETURN || "CREDIT_NOTE",
+          voucherType: destVoucherType,
           referenceNumber: refDocNo,
           narration: `Inter-Company Sales Return Credit Note #${refDocNo} from ${originName}`,
           status: VOUCHER_STATUS.POSTED,
@@ -2781,6 +2771,11 @@ export const syncInterCompanyDestinationLedger = async (returnDoc, userId = null
         } catch {
           // non-blocking
         }
+
+        await PurchaseReturn.findByIdAndUpdate(returnDoc._id, {
+          $set: { destinationJournalVoucherId: jv._id },
+        });
+        return jv._id;
       }
     }
   } catch (jvErr) {
@@ -3197,10 +3192,6 @@ const receiveReturnBox = async (
 
     await session.commitTransaction();
     session.endSession();
-
-    if (returnDoc.isInterCompany || returnDoc.shippingDetails?.destinationCompanyId) {
-      syncInterCompanyDestinationLedger(returnDoc, userId).catch(() => {});
-    }
 
     return updated;
   } catch (err) {

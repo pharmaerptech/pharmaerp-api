@@ -84,8 +84,9 @@ const findPurchaseReturns = async (query = {}, options = {}) => {
   const limit = Math.max(1, parseInt(options.limit, 10) || 50);
   const skip = (page - 1) * limit;
   const sort = options.sort || { returnDate: -1, createdAt: -1 };
+  const includeSummary = options.includeSummary !== false && page === 1;
 
-  const [data, total] = await Promise.all([
+  const [data, total, summaryAgg] = await Promise.all([
     PurchaseReturn.find(query)
       .populate("companyId", "name legalName gstin code")
       .populate(
@@ -96,7 +97,7 @@ const findPurchaseReturns = async (query = {}, options = {}) => {
       .populate("sourceBranchId", "name branchCode address")
       .populate("shippingDetails.destinationCompanyId", "name legalName gstin")
       .populate("shippingDetails.destinationBranchId", "name branchCode address phone")
-    .populate("shippingDetails.destinationSupplierId", "businessName name contactPerson mobile phone gstNumber address")
+      .populate("shippingDetails.destinationSupplierId", "businessName name contactPerson mobile phone gstNumber address")
       .populate("shippingDetails.receivedBy", "name")
       .populate("createdBy", "name")
       .sort(sort)
@@ -104,7 +105,56 @@ const findPurchaseReturns = async (query = {}, options = {}) => {
       .limit(limit)
       .lean(),
     PurchaseReturn.countDocuments(query),
+    includeSummary
+      ? PurchaseReturn.aggregate([
+          { $match: query },
+          {
+            $group: {
+              _id: null,
+              totalDebitValue: { $sum: { $ifNull: ["$grandTotal", 0] } },
+              totalGstValue: { $sum: { $ifNull: ["$totalGst", 0] } },
+              inTransitCount: {
+                $sum: {
+                  $cond: [{ $eq: ["$shippingDetails.transitStatus", "IN_TRANSIT"] }, 1, 0],
+                },
+              },
+              receivedCount: {
+                $sum: {
+                  $cond: [{ $eq: ["$shippingDetails.transitStatus", "RECEIVED"] }, 1, 0],
+                },
+              },
+              scrapCount: {
+                $sum: {
+                  $cond: [{ $in: ["$returnMotive", ["EXPIRED", "BROKEN"]] }, 1, 0],
+                },
+              },
+              sellableCount: {
+                $sum: {
+                  $cond: [{ $eq: ["$returnMotive", "SELLABLE"] }, 1, 0],
+                },
+              },
+              approvedCount: {
+                $sum: {
+                  $cond: [{ $eq: ["$isApproved", true] }, 1, 0],
+                },
+              },
+            },
+          },
+        ])
+      : Promise.resolve([]),
   ]);
+
+  const summary = summaryAgg?.[0]
+    ? {
+        totalDebitValue: Number(summaryAgg[0].totalDebitValue || 0),
+        totalGstValue: Number(summaryAgg[0].totalGstValue || 0),
+        inTransitCount: Number(summaryAgg[0].inTransitCount || 0),
+        receivedCount: Number(summaryAgg[0].receivedCount || 0),
+        scrapCount: Number(summaryAgg[0].scrapCount || 0),
+        sellableCount: Number(summaryAgg[0].sellableCount || 0),
+        approvedCount: Number(summaryAgg[0].approvedCount || 0),
+      }
+    : undefined;
 
   return {
     data,
@@ -112,6 +162,8 @@ const findPurchaseReturns = async (query = {}, options = {}) => {
     page,
     limit,
     totalPages: Math.ceil(total / limit),
+    hasMore: page * limit < total,
+    ...(summary ? { summary } : {}),
   };
 };
 

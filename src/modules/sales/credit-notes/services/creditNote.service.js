@@ -119,109 +119,8 @@ export const issueCreditNote = async (data, options = {}) => {
 
   const [createdNote] = await CreditNote.create([creditNotePayload], { session });
 
-  if (isSupplier && supplierId) {
-    try {
-      const resolvedCompanyId = companyId?._id || companyId;
-      const resolvedWorkspaceId = workspaceId?._id || workspaceId;
-      const resolvedUserId = user?._id || user || null;
-      const resolvedSupplierId = supplierId?._id || supplierId;
-
-      const Supplier = mongoose.model("Supplier");
-      const supplier = await Supplier.findById(resolvedSupplierId);
-      if (supplier) {
-        const { ensureSupplierLedgerAccount } = await import(
-          "../../../parties/suppliers/services/supplier.service.js"
-        );
-        const supplierAccountId = await ensureSupplierLedgerAccount(
-          supplier,
-          resolvedCompanyId,
-          resolvedWorkspaceId,
-          resolvedUserId
-        );
-
-        const { ensurePurchaseAccounts } = await import(
-          "../../../catalog/purchase-returns/services/purchaseReturn.service.js"
-        );
-        const { cogsAccount: purchaseAccount, taxAccount } = await ensurePurchaseAccounts(
-          resolvedWorkspaceId,
-          resolvedCompanyId,
-          resolvedUserId
-        );
-
-        if (supplierAccountId && purchaseAccount) {
-          const lines = [
-            {
-              accountId: supplierAccountId.toString(),
-              debit: finalTotal,
-              credit: 0,
-              narration: `Credit Note #${creditNoteNo} to ${supplier.businessName || supplier.name || "Supplier"}`,
-            },
-            {
-              accountId: purchaseAccount._id.toString(),
-              debit: 0,
-              credit: Number(subtotal) || finalTotal,
-              narration: `Credit Note reversal #${creditNoteNo}`,
-            },
-          ];
-
-          if (taxAccount && Number(tax) > 0) {
-            lines.push({
-              accountId: taxAccount._id.toString(),
-              debit: 0,
-              credit: Number(tax),
-              narration: `ITC Reversal for Credit Note #${creditNoteNo}`,
-            });
-          }
-
-          const totDebit = lines.reduce((acc, l) => acc + l.debit, 0);
-          const totCredit = lines.reduce((acc, l) => acc + l.credit, 0);
-          if (Math.abs(totDebit - totCredit) > 0.0001) {
-            lines[1].credit += totDebit - totCredit;
-          }
-
-          const { default: journalVoucherService } = await import(
-            "../../../finance/journal-vouchers/services/journalVoucher.service.js"
-          );
-          const { VOUCHER_TYPE } = await import(
-            "../../../finance/journal-vouchers/constants/voucherType.constant.js"
-          );
-          const { VOUCHER_STATUS } = await import(
-            "../../../finance/journal-vouchers/constants/voucherStatus.constant.js"
-          );
-
-          const createdJV = await journalVoucherService.createJournalVoucher(
-            resolvedWorkspaceId,
-            resolvedCompanyId,
-            resolvedUserId,
-            {
-              lines,
-              voucherDate: new Date(),
-              voucherType: VOUCHER_TYPE.PURCHASE_RETURN,
-              referenceNumber: creditNoteNo,
-              narration: `Credit Note #${creditNoteNo} to ${supplier.businessName || supplier.name || "Supplier"}`,
-              status: VOUCHER_STATUS.POSTED,
-            },
-            session ? { session } : {}
-          );
-
-          if (createdJV?._id) {
-            const { default: journalPostingService } = await import(
-              "../../../finance/journal-vouchers/services/journalPosting.service.js"
-            );
-            await journalPostingService.postJournalVoucher(
-              createdJV._id,
-              resolvedCompanyId,
-              resolvedWorkspaceId,
-              resolvedUserId,
-              session ? { session } : {}
-            );
-          }
-        }
-      }
-    } catch (suppJvErr) {
-      console.error("Failed to post journal voucher for supplier credit note:", suppJvErr);
-    }
-  } else if (customerId) {
+  // Supplier Credit Notes defer financial ledger posting until the return is approved (Approve Return).
+  if (!isSupplier && customerId) {
     // Atomically increment customer's creditNoteBalance
     await Customer.findByIdAndUpdate(
       customerId,
@@ -592,10 +491,15 @@ export const getCreditNotes = async (query = {}, options = {}) => {
                 batch: it.batchNo,
                 expiry: it.expiry || "",
                 expiryDate: it.expiry || "",
+                purchaseBillNo: it.purchaseBillNo || "",
+                sourceBin: it.sourceBin || "",
                 qty: it.returnQty,
                 quantity: it.returnQty,
                 rate: it.rate,
                 unitPrice: it.rate,
+                schemeDiscountPct: Number(it.schemeDiscountPct || 0),
+                discountPct: Number(it.discountPct || 0),
+                conditionDiscountPct: Number(it.conditionDiscountPct || 0),
                 taxableAmount: it.taxableAmount,
                 gstPct: it.gstPct,
                 gstRate: it.gstPct,
@@ -806,10 +710,15 @@ export const getSupplierCreditNotes = async (
                 batch: it.batchNo,
                 expiry: it.expiry || "",
                 expiryDate: it.expiry || "",
+                purchaseBillNo: it.purchaseBillNo || "",
+                sourceBin: it.sourceBin || "",
                 qty: it.returnQty,
                 quantity: it.returnQty,
                 rate: it.rate,
                 unitPrice: it.rate,
+                schemeDiscountPct: Number(it.schemeDiscountPct || 0),
+                discountPct: Number(it.discountPct || 0),
+                conditionDiscountPct: Number(it.conditionDiscountPct || 0),
                 taxableAmount: it.taxableAmount,
                 gstPct: it.gstPct,
                 gstRate: it.gstPct,
@@ -998,13 +907,21 @@ export const getCreditNoteById = async (idOrNo, companyId, workspaceId) => {
         const prId = cnObj.sourceReturnId._id || cnObj.sourceReturnId;
         const pr = await PurchaseReturnModel.findById(prId).lean();
         if (pr && Array.isArray(pr.items) && pr.items.length > 0) {
-          const prItemsMap = new Map();
-          pr.items.forEach((item) => {
-            prItemsMap.set(String(item.productId), item);
-          });
-
           cnObj.items = (cnObj.items || []).map((it, idx) => {
-            const matchedPrItem = prItemsMap.get(String(it.productId)) || pr.items[idx] || pr.items[0];
+            const idxMatch =
+              pr.items[idx] && String(pr.items[idx].productId) === String(it.productId)
+                ? pr.items[idx]
+                : null;
+            const matchedPrItem =
+              idxMatch ||
+              pr.items.find(
+                (p) =>
+                  String(p.productId) === String(it.productId) &&
+                  String(p.batchNo || "").trim() === String(it.batchNo || "").trim()
+              ) ||
+              pr.items.find((p) => String(p.productId) === String(it.productId)) ||
+              pr.items[idx] ||
+              pr.items[0];
             return {
               ...it,
               batchNo: it.batchNo || matchedPrItem?.batchNo || "",
@@ -1012,6 +929,13 @@ export const getCreditNoteById = async (idOrNo, companyId, workspaceId) => {
               batch: it.batch || it.batchNo || matchedPrItem?.batchNo || "",
               expiry: it.expiry || matchedPrItem?.expiry || "",
               expiryDate: it.expiryDate || it.expiry || matchedPrItem?.expiry || "",
+              purchaseBillNo: it.purchaseBillNo || matchedPrItem?.purchaseBillNo || "",
+              sourceBin: it.sourceBin || matchedPrItem?.sourceBin || "",
+              schemeDiscountPct: Number(it.schemeDiscountPct ?? matchedPrItem?.schemeDiscountPct ?? 0),
+              discountPct: Number(it.discountPct ?? matchedPrItem?.discountPct ?? 0),
+              conditionDiscountPct: Number(
+                it.conditionDiscountPct ?? matchedPrItem?.conditionDiscountPct ?? 0
+              ),
             };
           });
         }

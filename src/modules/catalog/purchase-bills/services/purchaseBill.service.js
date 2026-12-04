@@ -854,17 +854,36 @@ const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => 
   const hasCreditNotes = Array.isArray(creditNoteIds) && creditNoteIds.length > 0;
   const isCreditNoteMode = paymentMode === "CREDIT_NOTE" || hasCreditNotes;
 
+  const getAccountForMode = async (mode) => {
+    const normalized = String(mode || "").toUpperCase();
+    if (normalized === "BANK" || normalized === "CHEQUE") {
+      return (
+        (await Account.findOne({ workspaceId, companyId, accountCode: "BANK" })) ||
+        (await Account.findOne({ workspaceId, companyId, accountCategory: "BANK" })) ||
+        (await Account.findOne({ workspaceId, companyId, accountCode: "CASH" })) ||
+        (await Account.findOne({ workspaceId, companyId, accountCategory: "CASH" }))
+      );
+    }
+    if (normalized === "UPI") {
+      return (
+        (await Account.findOne({ workspaceId, companyId, accountCode: "UPI" })) ||
+        (await Account.findOne({ workspaceId, companyId, accountCategory: "BANK" })) ||
+        (await Account.findOne({ workspaceId, companyId, accountCode: "BANK" })) ||
+        (await Account.findOne({ workspaceId, companyId, accountCategory: "CASH" }))
+      );
+    }
+    return (
+      (await Account.findOne({ workspaceId, companyId, accountCode: "CASH" })) ||
+      (await Account.findOne({ workspaceId, companyId, accountCategory: "CASH" }))
+    );
+  };
+
   let paymentAccount = null;
   if (!isCreditNoteMode || hasCreditNotes) {
     if (accountId) {
       paymentAccount = await Account.findOne({ _id: accountId, workspaceId, companyId });
     } else {
-      const targetCategory = paymentMode === "BANK" ? "BANK" : "CASH";
-      const targetCode = paymentMode === "BANK" ? "BANK" : "CASH";
-      paymentAccount = await Account.findOne({ workspaceId, companyId, accountCode: targetCode }) 
-                    || await Account.findOne({ workspaceId, companyId, accountCategory: targetCategory })
-                    || await Account.findOne({ workspaceId, companyId, accountCode: "CASH" }) 
-                    || await Account.findOne({ workspaceId, companyId, accountCategory: "CASH" });
+      paymentAccount = await getAccountForMode(paymentMode);
     }
 
     if (!paymentAccount && !hasCreditNotes && !isSplitMode) {
@@ -908,228 +927,8 @@ const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => 
   // 2. Process Settlement based on Payment Mode or Multi-Method Split
   const redeemedNoteNumbers = [];
 
-  if (isSplitMode) {
-    const cashPortion = Math.round(Number(splitPayments.cash || 0) * 100) / 100;
-    const upiPortion = Math.round(Number(splitPayments.upi || 0) * 100) / 100;
-    const bankPortion = Math.round(Number(splitPayments.bank || splitPayments.cheque || 0) * 100) / 100;
-    const cnPortion = Math.round(Number(splitPayments.creditNote || 0) * 100) / 100;
-
-    // A. Redeem Credit Notes if CN portion > 0 or credit notes provided
-    if (cnPortion > 0 || hasCreditNotes) {
-      let cnDocs = [];
-      if (Array.isArray(creditNoteIds) && creditNoteIds.length > 0) {
-        cnDocs = await CreditNote.find({
-          _id: { $in: creditNoteIds },
-          workspaceId,
-          companyId,
-          partyType: "SUPPLIER",
-          $or: [{ isApproved: true }, { status: CREDIT_NOTE_STATUS.APPROVED }],
-          isDeleted: false,
-        }).sort({ issueDate: 1, createdAt: 1 });
-      } else {
-        cnDocs = await CreditNote.find({
-          supplierId: supplier._id,
-          workspaceId,
-          companyId,
-          partyType: "SUPPLIER",
-          $or: [{ isApproved: true }, { status: CREDIT_NOTE_STATUS.APPROVED }],
-          status: { $in: [CREDIT_NOTE_STATUS.APPROVED, CREDIT_NOTE_STATUS.PARTIALLY_REDEEMED] },
-          balanceAmount: { $gt: 0 },
-          isDeleted: false,
-        }).sort({ issueDate: 1, createdAt: 1 });
-      }
-
-      let remainingCnToRedeem = cnPortion > 0 ? cnPortion : actualTotalAllocated;
-
-      for (const cn of cnDocs) {
-        if (remainingCnToRedeem <= 0.001) break;
-
-        const availBal = Math.round(Number(cn.balanceAmount || 0) * 100) / 100;
-        if (availBal <= 0) continue;
-
-        const deduct = Math.min(availBal, remainingCnToRedeem);
-        cn.redeemedAmount = Math.round((Number(cn.redeemedAmount || 0) + deduct) * 100) / 100;
-        cn.balanceAmount = Math.max(0, Math.round((availBal - deduct) * 100) / 100);
-
-        if (cn.balanceAmount <= 0.001) {
-          cn.status = CREDIT_NOTE_STATUS.FULLY_REDEEMED;
-          cn.balanceAmount = 0;
-        } else {
-          cn.status = CREDIT_NOTE_STATUS.PARTIALLY_REDEEMED;
-        }
-
-        cn.redemptions = cn.redemptions || [];
-        cn.redemptions.push({
-          invoiceId: allocations[0]?.billId || null,
-          invoiceNo: allocatedBillNos.join(", "),
-          amount: deduct,
-          redeemedAt: paymentDate ? new Date(paymentDate) : new Date(),
-          notes: narration || `Redeemed on bulk payment against bills: ${allocatedBillNos.join(", ")}`,
-        });
-
-        await cn.save();
-        redeemedNoteNumbers.push(cn.creditNoteNo);
-        remainingCnToRedeem = Math.round((remainingCnToRedeem - deduct) * 100) / 100;
-
-        // Ensure Supplier Ledger sync (Credit / CR entry on supplier ledger account)
-        try {
-          const { ensureSupplierLedgerAccount } = await import(
-            "../../../parties/suppliers/services/supplier.service.js"
-          );
-          const supplierAccountId = await ensureSupplierLedgerAccount(
-            supplier,
-            companyId,
-            workspaceId,
-            userId
-          );
-
-          const { ensurePurchaseAccounts } = await import(
-            "../../purchase-returns/services/purchaseReturn.service.js"
-          );
-          const { cogsAccount } = await ensurePurchaseAccounts(workspaceId, companyId, userId);
-
-          if (supplierAccountId && cogsAccount) {
-            const jv = await journalVoucherService.createJournalVoucher(workspaceId, companyId, userId, {
-              lines: [
-                {
-                  accountId: supplierAccountId.toString(),
-                  debit: 0,
-                  credit: Number(deduct),
-                  narration: `Credit Note #${cn.creditNoteNo} adjusted against Purchase Bills (${allocatedBillNos.join(", ")})`,
-                },
-                {
-                  accountId: cogsAccount._id.toString(),
-                  debit: Number(deduct),
-                  credit: 0,
-                  narration: `Credit Note #${cn.creditNoteNo} settlement adjustment`,
-                },
-              ],
-              voucherDate: paymentDate ? new Date(paymentDate) : new Date(),
-              voucherType: VOUCHER_TYPE.CREDIT_NOTE,
-              referenceNumber: cn.creditNoteNo,
-              narration: `Credit Note #${cn.creditNoteNo} adjusted against Purchase Bills (${allocatedBillNos.join(", ")})`,
-              status: VOUCHER_STATUS.POSTED,
-            });
-            if (jv?._id && !cn.journalVoucherId) {
-              cn.journalVoucherId = jv._id;
-              await cn.save();
-            }
-          }
-        } catch (jvErr) {
-          console.warn("Could not create ledger JV for credit note redemption:", jvErr?.message);
-        }
-      }
-    }
-
-    // Helper to find financial account
-    const getAccountForMode = async (mode) => {
-      if (mode === "BANK" || mode === "CHEQUE") {
-        return (
-          (await Account.findOne({ workspaceId, companyId, accountCode: "BANK" })) ||
-          (await Account.findOne({ workspaceId, companyId, accountCategory: "BANK" })) ||
-          (await Account.findOne({ workspaceId, companyId, accountCode: "CASH" })) ||
-          (await Account.findOne({ workspaceId, companyId, accountCategory: "CASH" }))
-        );
-      }
-      if (mode === "UPI") {
-        return (
-          (await Account.findOne({ workspaceId, companyId, accountCode: "UPI" })) ||
-          (await Account.findOne({ workspaceId, companyId, accountCategory: "BANK" })) ||
-          (await Account.findOne({ workspaceId, companyId, accountCode: "BANK" })) ||
-          (await Account.findOne({ workspaceId, companyId, accountCategory: "CASH" }))
-        );
-      }
-      return (
-        (await Account.findOne({ workspaceId, companyId, accountCode: "CASH" })) ||
-        (await Account.findOne({ workspaceId, companyId, accountCategory: "CASH" }))
-      );
-    };
-
-    // B. Post Payment JV for Cash portion
-    if (cashPortion > 0) {
-      const cashAcc = await getAccountForMode("CASH");
-      if (cashAcc) {
-        await journalVoucherService.createJournalVoucher(workspaceId, companyId, userId, {
-          lines: [
-            {
-              accountId: supplier.ledgerAccountId.toString(),
-              debit: Number(cashPortion),
-              credit: 0,
-              narration: narration || `Bulk Payment via Cash (${allocations.length} bills)`,
-            },
-            {
-              accountId: cashAcc._id.toString(),
-              debit: 0,
-              credit: Number(cashPortion),
-              narration: `Bulk Paid in Cash to ${supplier.name || supplier.businessName}`,
-            },
-          ],
-          voucherDate: paymentDate ? new Date(paymentDate) : new Date(),
-          voucherType: VOUCHER_TYPE.PAYMENT,
-          referenceNumber: referenceNumber || `BULK-CASH-${Date.now()}`,
-          narration: narration || `Bulk Payment (Cash portion) to supplier (${allocations.length} bills)`,
-          status: VOUCHER_STATUS.POSTED,
-        });
-      }
-    }
-
-    // C. Post Payment JV for UPI portion
-    if (upiPortion > 0) {
-      const upiAcc = await getAccountForMode("UPI");
-      if (upiAcc) {
-        await journalVoucherService.createJournalVoucher(workspaceId, companyId, userId, {
-          lines: [
-            {
-              accountId: supplier.ledgerAccountId.toString(),
-              debit: Number(upiPortion),
-              credit: 0,
-              narration: narration || `Bulk Payment via UPI (${allocations.length} bills)`,
-            },
-            {
-              accountId: upiAcc._id.toString(),
-              debit: 0,
-              credit: Number(upiPortion),
-              narration: `Bulk Paid via UPI to ${supplier.name || supplier.businessName}`,
-            },
-          ],
-          voucherDate: paymentDate ? new Date(paymentDate) : new Date(),
-          voucherType: VOUCHER_TYPE.PAYMENT,
-          referenceNumber: referenceNumber || `BULK-UPI-${Date.now()}`,
-          narration: narration || `Bulk Payment (UPI portion) to supplier (${allocations.length} bills)`,
-          status: VOUCHER_STATUS.POSTED,
-        });
-      }
-    }
-
-    // D. Post Payment JV for Bank/Cheque portion
-    if (bankPortion > 0) {
-      const bankAcc = await getAccountForMode("BANK");
-      if (bankAcc) {
-        await journalVoucherService.createJournalVoucher(workspaceId, companyId, userId, {
-          lines: [
-            {
-              accountId: supplier.ledgerAccountId.toString(),
-              debit: Number(bankPortion),
-              credit: 0,
-              narration: narration || `Bulk Payment via Bank/Cheque (${allocations.length} bills)`,
-            },
-            {
-              accountId: bankAcc._id.toString(),
-              debit: 0,
-              credit: Number(bankPortion),
-              narration: `Bulk Paid via Bank/Cheque to ${supplier.name || supplier.businessName}`,
-            },
-          ],
-          voucherDate: paymentDate ? new Date(paymentDate) : new Date(),
-          voucherType: VOUCHER_TYPE.PAYMENT,
-          referenceNumber: referenceNumber || `BULK-BANK-${Date.now()}`,
-          narration: narration || `Bulk Payment (Bank/Cheque portion) to supplier (${allocations.length} bills)`,
-          status: VOUCHER_STATUS.POSTED,
-        });
-      }
-    }
-  } else if (isCreditNoteMode) {
-    // Look up selected Credit Notes (strictly approved)
+  // Shared helper: redeem supplier Credit Notes and DEBIT supplier payable account
+  const redeemCreditNotesAndDebitSupplier = async (maxToRedeem, { requireFound = false } = {}) => {
     let cnDocs = [];
     if (Array.isArray(creditNoteIds) && creditNoteIds.length > 0) {
       cnDocs = await CreditNote.find({
@@ -1153,11 +952,11 @@ const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => 
       }).sort({ issueDate: 1, createdAt: 1 });
     }
 
-    if (!cnDocs || cnDocs.length === 0) {
+    if (requireFound && (!cnDocs || cnDocs.length === 0)) {
       throw new ApiError(400, "No active approved credit notes found for this supplier");
     }
 
-    let remainingToRedeem = actualTotalAllocated;
+    let remainingToRedeem = Math.max(0, Math.round(Number(maxToRedeem || 0) * 100) / 100);
 
     for (const cn of cnDocs) {
       if (remainingToRedeem <= 0.001) break;
@@ -1189,7 +988,7 @@ const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => 
       redeemedNoteNumbers.push(cn.creditNoteNo);
       remainingToRedeem = Math.round((remainingToRedeem - deduct) * 100) / 100;
 
-      // Ensure Supplier Ledger sync (Credit / CR entry on supplier ledger account)
+      // Debit Supplier Payable account (reduces CR payable balance) and Credit COGS/Return offset
       try {
         const { ensureSupplierLedgerAccount } = await import(
           "../../../parties/suppliers/services/supplier.service.js"
@@ -1211,14 +1010,14 @@ const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => 
             lines: [
               {
                 accountId: supplierAccountId.toString(),
-                debit: 0,
-                credit: Number(deduct),
+                debit: Number(deduct),
+                credit: 0,
                 narration: `Credit Note #${cn.creditNoteNo} adjusted against Purchase Bills (${allocatedBillNos.join(", ")})`,
               },
               {
                 accountId: cogsAccount._id.toString(),
-                debit: Number(deduct),
-                credit: 0,
+                debit: 0,
+                credit: Number(deduct),
                 narration: `Credit Note #${cn.creditNoteNo} settlement adjustment`,
               },
             ],
@@ -1238,11 +1037,122 @@ const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => 
       }
     }
 
-    // If credit notes did not cover the full allocated total, post Payment JV for the remaining cash/bank portion
+    return remainingToRedeem;
+  };
+
+  if (isSplitMode) {
+    const cashPortion = Math.round(Number(splitPayments.cash || 0) * 100) / 100;
+    const upiPortion = Math.round(Number(splitPayments.upi || 0) * 100) / 100;
+    const bankPortion = Math.round(Number(splitPayments.bank || splitPayments.cheque || 0) * 100) / 100;
+    const cnPortion = Math.round(Number(splitPayments.creditNote || 0) * 100) / 100;
+
+    let remainingAllocatable = actualTotalAllocated;
+
+    // A. Redeem Credit Notes if CN portion > 0 or credit notes provided
+    if (cnPortion > 0 || hasCreditNotes) {
+      const targetCn = cnPortion > 0 ? Math.min(cnPortion, remainingAllocatable) : remainingAllocatable;
+      const unredeemed = await redeemCreditNotesAndDebitSupplier(targetCn);
+      const redeemedCnAmt = Math.max(0, Math.round((targetCn - unredeemed) * 100) / 100);
+      remainingAllocatable = Math.max(0, Math.round((remainingAllocatable - redeemedCnAmt) * 100) / 100);
+    }
+
+    // B. Post Payment JV for Cash portion
+    const effectiveCash = Math.min(cashPortion, remainingAllocatable);
+    if (effectiveCash > 0) {
+      const cashAcc = await getAccountForMode("CASH");
+      if (cashAcc) {
+        await journalVoucherService.createJournalVoucher(workspaceId, companyId, userId, {
+          lines: [
+            {
+              accountId: supplier.ledgerAccountId.toString(),
+              debit: Number(effectiveCash),
+              credit: 0,
+              narration: narration || `Bulk Payment via Cash (${allocations.length} bills)`,
+            },
+            {
+              accountId: cashAcc._id.toString(),
+              debit: 0,
+              credit: Number(effectiveCash),
+              narration: `Bulk Paid in Cash to ${supplier.name || supplier.businessName}`,
+            },
+          ],
+          voucherDate: paymentDate ? new Date(paymentDate) : new Date(),
+          voucherType: VOUCHER_TYPE.PAYMENT,
+          referenceNumber: referenceNumber || `BULK-CASH-${Date.now()}`,
+          narration: narration || `Bulk Payment (Cash portion) to supplier (${allocations.length} bills)`,
+          status: VOUCHER_STATUS.POSTED,
+        });
+        remainingAllocatable = Math.max(0, Math.round((remainingAllocatable - effectiveCash) * 100) / 100);
+      }
+    }
+
+    // C. Post Payment JV for UPI portion
+    const effectiveUpi = Math.min(upiPortion, remainingAllocatable);
+    if (effectiveUpi > 0) {
+      const upiAcc = await getAccountForMode("UPI");
+      if (upiAcc) {
+        await journalVoucherService.createJournalVoucher(workspaceId, companyId, userId, {
+          lines: [
+            {
+              accountId: supplier.ledgerAccountId.toString(),
+              debit: Number(effectiveUpi),
+              credit: 0,
+              narration: narration || `Bulk Payment via UPI (${allocations.length} bills)`,
+            },
+            {
+              accountId: upiAcc._id.toString(),
+              debit: 0,
+              credit: Number(effectiveUpi),
+              narration: `Bulk Paid via UPI to ${supplier.name || supplier.businessName}`,
+            },
+          ],
+          voucherDate: paymentDate ? new Date(paymentDate) : new Date(),
+          voucherType: VOUCHER_TYPE.PAYMENT,
+          referenceNumber: referenceNumber || `BULK-UPI-${Date.now()}`,
+          narration: narration || `Bulk Payment (UPI portion) to supplier (${allocations.length} bills)`,
+          status: VOUCHER_STATUS.POSTED,
+        });
+        remainingAllocatable = Math.max(0, Math.round((remainingAllocatable - effectiveUpi) * 100) / 100);
+      }
+    }
+
+    // D. Post Payment JV for Bank/Cheque portion
+    const effectiveBank = Math.min(bankPortion, remainingAllocatable);
+    if (effectiveBank > 0) {
+      const bankAcc = await getAccountForMode("BANK");
+      if (bankAcc) {
+        await journalVoucherService.createJournalVoucher(workspaceId, companyId, userId, {
+          lines: [
+            {
+              accountId: supplier.ledgerAccountId.toString(),
+              debit: Number(effectiveBank),
+              credit: 0,
+              narration: narration || `Bulk Payment via Bank/Cheque (${allocations.length} bills)`,
+            },
+            {
+              accountId: bankAcc._id.toString(),
+              debit: 0,
+              credit: Number(effectiveBank),
+              narration: `Bulk Paid via Bank/Cheque to ${supplier.name || supplier.businessName}`,
+            },
+          ],
+          voucherDate: paymentDate ? new Date(paymentDate) : new Date(),
+          voucherType: VOUCHER_TYPE.PAYMENT,
+          referenceNumber: referenceNumber || `BULK-BANK-${Date.now()}`,
+          narration: narration || `Bulk Payment (Bank/Cheque portion) to supplier (${allocations.length} bills)`,
+          status: VOUCHER_STATUS.POSTED,
+        });
+      }
+    }
+  } else if (isCreditNoteMode) {
+    const remainingToRedeem = await redeemCreditNotesAndDebitSupplier(actualTotalAllocated, {
+      requireFound: true,
+    });
+
+    // If credit notes did not cover the full allocated total, post Payment JV for the remaining cash/UPI/bank portion
     if (remainingToRedeem > 0.001) {
       if (!paymentAccount) {
-        paymentAccount = await Account.findOne({ workspaceId, companyId, accountCode: "CASH" }) 
-                      || await Account.findOne({ workspaceId, companyId, accountCategory: "CASH" });
+        paymentAccount = await getAccountForMode(paymentMode);
       }
 
       if (paymentAccount) {
@@ -1258,7 +1168,7 @@ const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => 
             debit: 0,
             credit: Number(remainingToRedeem),
             narration: narration || `Bulk Paid balance to supplier`,
-          }
+          },
         ];
 
         await journalVoucherService.createJournalVoucher(workspaceId, companyId, userId, {

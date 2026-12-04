@@ -291,35 +291,6 @@ export const computeSupplierOutstanding = async (
     };
   }
 
-  // Self-heal: Check if any dispatched purchase returns for this supplier are missing ledger sync
-  try {
-    const PurchaseReturn = mongoose.model("PurchaseReturn");
-    const unsyncedReturns = await PurchaseReturn.find({
-      workspaceId: new mongoose.Types.ObjectId(workspaceId),
-      companyId: new mongoose.Types.ObjectId(companyId),
-      $or: [
-        { supplierId: supplier._id },
-        { "shippingDetails.destinationSupplierId": supplier._id },
-      ],
-      "shippingDetails.transitStatus": { $in: ["IN_TRANSIT", "DELIVERED", "DISPATCHED"] },
-      $or: [
-        { journalVoucherId: null },
-        { journalVoucherId: { $exists: false } },
-      ],
-    }).lean();
-
-    if (unsyncedReturns.length > 0) {
-      const { syncPurchaseReturnLedger } = await import(
-        "../../../catalog/purchase-returns/services/purchaseReturn.service.js"
-      );
-      for (const ret of unsyncedReturns) {
-        await syncPurchaseReturnLedger(ret, ret.creditNoteNo);
-      }
-    }
-  } catch (healErr) {
-    console.warn("Self-healing supplier ledger sync in outstanding computation warning:", healErr?.message);
-  }
-
   const aggregate = await Ledger.aggregate([
     {
       $match: {
