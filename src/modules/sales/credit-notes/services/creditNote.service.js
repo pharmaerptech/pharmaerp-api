@@ -425,6 +425,138 @@ export const cancelCreditNote = async (
   return creditNote;
 };
 
+const mapPurchaseReturnCreditNoteFields = (pr, fallbackSupplier = null) => {
+  const supp =
+    pr.supplierId && typeof pr.supplierId === "object" && pr.supplierId._id
+      ? pr.supplierId
+      : fallbackSupplier || {};
+
+  return {
+    workspaceId: pr.workspaceId,
+    companyId: pr.companyId,
+    branchId: pr.branchId,
+    partyType: "SUPPLIER",
+    customerId: null,
+    supplierId: supp._id || pr.supplierId || fallbackSupplier?._id || null,
+    supplierName:
+      supp.businessName ||
+      supp.name ||
+      fallbackSupplier?.businessName ||
+      fallbackSupplier?.name ||
+      "Supplier",
+    supplierPhone:
+      supp.mobile ||
+      supp.phone ||
+      fallbackSupplier?.mobile ||
+      fallbackSupplier?.phone ||
+      null,
+    supplierGst: supp.gstNumber || fallbackSupplier?.gstNumber || null,
+    billingMode: "B2B",
+    source: CREDIT_NOTE_SOURCE.PURCHASE_RETURN,
+    sourceReturnModel: "PurchaseReturn",
+    sourceReturnId: pr._id,
+    sourceReturnNo: pr.debitNoteNo || pr.returnNo,
+    subtotal: pr.taxableSubtotal || 0,
+    discount: 0,
+    tax: pr.totalGst || 0,
+    cgst: 0,
+    sgst: 0,
+    igst: 0,
+    roundOff: pr.roundOff || 0,
+    totalAmount: pr.grandTotal || 0,
+    items: (pr.items || []).map((it) => ({
+      productId: it.productId,
+      productName: it.productName,
+      pack: it.pack,
+      batchNo: it.batchNo,
+      batchNumber: it.batchNo,
+      batch: it.batchNo,
+      expiry: it.expiry || "",
+      expiryDate: it.expiry || "",
+      purchaseBillNo: it.purchaseBillNo || "",
+      sourceBin: it.sourceBin || "",
+      qty: it.returnQty,
+      quantity: it.returnQty,
+      rate: it.rate,
+      unitPrice: it.rate,
+      schemeDiscountPct: Number(it.schemeDiscountPct || 0),
+      discountPct: Number(it.discountPct || 0),
+      conditionDiscountPct: Number(it.conditionDiscountPct || 0),
+      taxableAmount: it.taxableAmount,
+      gstPct: it.gstPct,
+      gstRate: it.gstPct,
+      totalAmount: it.totalAmount,
+      total: it.totalAmount,
+    })),
+    notes: `Purchase Return Credit Note for #${pr.debitNoteNo || pr.returnNo}`,
+  };
+};
+
+const syncPurchaseReturnCreditNoteSafely = async (pr, fallbackSupplier = null) => {
+  if (!pr?._id || !pr?.workspaceId || !pr?.creditNoteNo) return;
+
+  const fieldsToSet = mapPurchaseReturnCreditNoteFields(pr, fallbackSupplier);
+  const existingByNo = await CreditNote.findOne({
+    workspaceId: pr.workspaceId,
+    creditNoteNo: pr.creditNoteNo,
+  })
+    .select("_id companyId source sourceReturnId partyType isDeleted")
+    .lean();
+
+  if (existingByNo) {
+    const sameReturn =
+      existingByNo.sourceReturnId &&
+      String(existingByNo.sourceReturnId) === String(pr._id);
+    const orphanSupplierDoc =
+      !existingByNo.sourceReturnId && existingByNo.partyType === "SUPPLIER";
+
+    if ((sameReturn || orphanSupplierDoc) && !existingByNo.isDeleted) {
+      await CreditNote.findOneAndUpdate(
+        { _id: existingByNo._id },
+        {
+          $set: {
+            ...fieldsToSet,
+            companyId: existingByNo.companyId || pr.companyId,
+          },
+        }
+      );
+    }
+    return;
+  }
+
+  try {
+    await CreditNote.findOneAndUpdate(
+      {
+        workspaceId: pr.workspaceId,
+        companyId: pr.companyId,
+        sourceReturnId: pr._id,
+        source: CREDIT_NOTE_SOURCE.PURCHASE_RETURN,
+      },
+      {
+        $set: {
+          ...fieldsToSet,
+          creditNoteNo: pr.creditNoteNo,
+        },
+        $setOnInsert: {
+          balanceAmount: pr.grandTotal || 0,
+          status: CREDIT_NOTE_STATUS.ACTIVE,
+          issueDate:
+            pr.creditNoteDate ||
+            pr.shippingDetails?.dispatchedAt ||
+            pr.returnDate ||
+            new Date(),
+          redeemedAmount: 0,
+        },
+      },
+      { upsert: true }
+    );
+  } catch (err) {
+    if (err?.code !== 11000) {
+      throw err;
+    }
+  }
+};
+
 /**
  * Get all credit notes with filters
  */
@@ -446,74 +578,7 @@ export const getCreditNotes = async (query = {}, options = {}) => {
         .lean();
 
       for (const pr of prsToSync) {
-        const supp = pr.supplierId || {};
-        await CreditNote.findOneAndUpdate(
-          {
-            workspaceId: pr.workspaceId,
-            companyId: pr.companyId,
-            sourceReturnId: pr._id,
-            source: CREDIT_NOTE_SOURCE.PURCHASE_RETURN,
-          },
-          {
-            $set: {
-              workspaceId: pr.workspaceId,
-              companyId: pr.companyId,
-              branchId: pr.branchId,
-              creditNoteNo: pr.creditNoteNo,
-              partyType: "SUPPLIER",
-              customerId: null,
-              supplierId: supp._id || pr.supplierId || null,
-              supplierName: supp.businessName || supp.name || "Supplier",
-              supplierPhone: supp.mobile || supp.phone || null,
-              supplierGst: supp.gstNumber || null,
-              billingMode: "B2B",
-              source: CREDIT_NOTE_SOURCE.PURCHASE_RETURN,
-              sourceReturnModel: "PurchaseReturn",
-              sourceReturnId: pr._id,
-              sourceReturnNo: pr.debitNoteNo || pr.returnNo,
-              subtotal: pr.taxableSubtotal || 0,
-              discount: 0,
-              tax: pr.totalGst || 0,
-              cgst: 0,
-              sgst: 0,
-              igst: 0,
-              roundOff: pr.roundOff || 0,
-              totalAmount: pr.grandTotal || 0,
-              balanceAmount: pr.grandTotal || 0,
-              status: CREDIT_NOTE_STATUS.ACTIVE,
-              issueDate: pr.creditNoteDate || pr.shippingDetails?.dispatchedAt || pr.returnDate || new Date(),
-              items: (pr.items || []).map((it) => ({
-                productId: it.productId,
-                productName: it.productName,
-                pack: it.pack,
-                batchNo: it.batchNo,
-                batchNumber: it.batchNo,
-                batch: it.batchNo,
-                expiry: it.expiry || "",
-                expiryDate: it.expiry || "",
-                purchaseBillNo: it.purchaseBillNo || "",
-                sourceBin: it.sourceBin || "",
-                qty: it.returnQty,
-                quantity: it.returnQty,
-                rate: it.rate,
-                unitPrice: it.rate,
-                schemeDiscountPct: Number(it.schemeDiscountPct || 0),
-                discountPct: Number(it.discountPct || 0),
-                conditionDiscountPct: Number(it.conditionDiscountPct || 0),
-                taxableAmount: it.taxableAmount,
-                gstPct: it.gstPct,
-                gstRate: it.gstPct,
-                totalAmount: it.totalAmount,
-                total: it.totalAmount,
-              })),
-              notes: `Purchase Return Credit Note for #${pr.debitNoteNo || pr.returnNo}`,
-            },
-            $setOnInsert: {
-              redeemedAmount: 0,
-            },
-          },
-          { upsert: true }
-        );
+        await syncPurchaseReturnCreditNoteSafely(pr);
       }
     }
   } catch (syncErr) {
@@ -668,74 +733,7 @@ export const getSupplierCreditNotes = async (
         .lean();
 
       for (const pr of prsToSync) {
-        const supp = pr.supplierId || {};
-        await CreditNote.findOneAndUpdate(
-          {
-            workspaceId: pr.workspaceId,
-            companyId: pr.companyId,
-            sourceReturnId: pr._id,
-            source: CREDIT_NOTE_SOURCE.PURCHASE_RETURN,
-          },
-          {
-            $set: {
-              workspaceId: pr.workspaceId,
-              companyId: pr.companyId,
-              branchId: pr.branchId,
-              creditNoteNo: pr.creditNoteNo,
-              partyType: "SUPPLIER",
-              customerId: null,
-              supplierId: supp._id || pr.supplierId || supplier._id,
-              supplierName: supp.businessName || supp.name || supplier.businessName || supplier.name || "Supplier",
-              supplierPhone: supp.mobile || supp.phone || supplier.mobile || null,
-              supplierGst: supp.gstNumber || null,
-              billingMode: "B2B",
-              source: CREDIT_NOTE_SOURCE.PURCHASE_RETURN,
-              sourceReturnModel: "PurchaseReturn",
-              sourceReturnId: pr._id,
-              sourceReturnNo: pr.debitNoteNo || pr.returnNo,
-              subtotal: pr.taxableSubtotal || 0,
-              discount: 0,
-              tax: pr.totalGst || 0,
-              cgst: 0,
-              sgst: 0,
-              igst: 0,
-              roundOff: pr.roundOff || 0,
-              totalAmount: pr.grandTotal || 0,
-              items: (pr.items || []).map((it) => ({
-                productId: it.productId,
-                productName: it.productName,
-                pack: it.pack,
-                batchNo: it.batchNo,
-                batchNumber: it.batchNo,
-                batch: it.batchNo,
-                expiry: it.expiry || "",
-                expiryDate: it.expiry || "",
-                purchaseBillNo: it.purchaseBillNo || "",
-                sourceBin: it.sourceBin || "",
-                qty: it.returnQty,
-                quantity: it.returnQty,
-                rate: it.rate,
-                unitPrice: it.rate,
-                schemeDiscountPct: Number(it.schemeDiscountPct || 0),
-                discountPct: Number(it.discountPct || 0),
-                conditionDiscountPct: Number(it.conditionDiscountPct || 0),
-                taxableAmount: it.taxableAmount,
-                gstPct: it.gstPct,
-                gstRate: it.gstPct,
-                totalAmount: it.totalAmount,
-                total: it.totalAmount,
-              })),
-              notes: `Purchase Return Credit Note for #${pr.debitNoteNo || pr.returnNo}`,
-            },
-            $setOnInsert: {
-              balanceAmount: pr.grandTotal || 0,
-              status: CREDIT_NOTE_STATUS.ACTIVE,
-              issueDate: pr.creditNoteDate || pr.shippingDetails?.dispatchedAt || pr.returnDate || new Date(),
-              redeemedAmount: 0,
-            },
-          },
-          { upsert: true }
-        );
+        await syncPurchaseReturnCreditNoteSafely(pr, supplier);
       }
     }
   } catch (syncErr) {

@@ -306,6 +306,7 @@ export const getProductFacilityBatchesByQueryV2 = asyncHandler(async (req, res) 
 
   // 3. Branch / Facility Scoping
   const targetFacility = facility || facility_id || branch_id;
+  const extractedCompanyId = req.companyId || req.headers["x-company-id"] || req.body?.companyId || null;
   let targetBranchIds = [];
   if (targetFacility && targetFacility !== "all_facility") {
     if (!mongoose.Types.ObjectId.isValid(targetFacility)) {
@@ -316,7 +317,6 @@ export const getProductFacilityBatchesByQueryV2 = asyncHandler(async (req, res) 
     andConditions.push({ branch_id: branchObjectId });
   } else {
     // If the companyId is sent via headers or body but NOT in req.companyId because companyContextMiddleware is missing
-    const extractedCompanyId = req.companyId || req.headers["x-company-id"] || req.body.companyId;
     if (extractedCompanyId) {
       const BranchModel = mongoose.model("Branch");
       const validBranches = await BranchModel.find({ companyId: extractedCompanyId, isDeleted: false }).select("_id").lean();

@@ -6,6 +6,7 @@ import financialPeriodRepository from "../../../finance/financial-periods/reposi
 import Batch from "../../products/models/batch.model.js";
 import ProductFacility from "../../products/models/productFacility.model.js";
 import Supplier from "../../../parties/suppliers/models/supplier.model.js";
+import Customer from "../../../parties/customers/models/customer.model.js";
 import Company from "../../../organization/companies/models/company.model.js";
 import WorkspaceProduct from "../../products/models/workspaceProduct.model.js";
 import branchRepository from "../../../organization/branches/repositories/branch.repository.js";
@@ -16,6 +17,7 @@ import { VOUCHER_TYPE } from "../../../finance/journal-vouchers/constants/vouche
 import { VOUCHER_STATUS } from "../../../finance/journal-vouchers/constants/voucherStatus.constant.js";
 import SalesInvoice from "../../../sales/invoices/models/invoice.model.js";
 import CreditNote from "../../../sales/credit-notes/models/creditNote.model.js";
+import CustomerCreditTransaction from "../../../parties/customers/models/customerCreditTransaction.model.js";
 import { CREDIT_NOTE_STATUS } from "../../../sales/credit-notes/constants/creditNote.constant.js";
 
 const formatExpiry = (val) => {
@@ -813,7 +815,512 @@ const payPurchaseBill = async (billId, workspaceId, companyId, userId, payload) 
     status: VOUCHER_STATUS.POSTED,
   });
 
+  await syncInterCompanyCustomerLedgerOnPayment({
+    workspaceId,
+    buyerCompanyId: companyId,
+    userId,
+    supplier,
+    paidBills: [{ bill, amountAllocated: Number(amount) }],
+    paymentLegs: [
+      {
+        kind: "PAYMENT",
+        mode: payload.paymentMode || paymentAccount.accountCode || "CASH",
+        amount: Number(amount),
+        referenceNumber: referenceNumber || bill.purchaseBillNo,
+        narration: narration || `Payment received against Invoice #${bill.purchaseBillNo}`,
+      },
+    ],
+    paymentDate,
+  });
+
   return updatedBill;
+};
+
+/**
+ * Shared helper: resolve Financial Account by payment mode (CASH / UPI / BANK) for a company
+ */
+const resolveCompanyPaymentAccount = async (workspaceId, targetCompanyId, mode) => {
+  const normalized = String(mode || "").toUpperCase();
+  if (normalized === "BANK" || normalized === "CHEQUE") {
+    return (
+      (await Account.findOne({ workspaceId, companyId: targetCompanyId, accountCode: "BANK" })) ||
+      (await Account.findOne({ workspaceId, companyId: targetCompanyId, accountCategory: "BANK" })) ||
+      (await Account.findOne({ workspaceId, companyId: targetCompanyId, accountCode: "CASH" })) ||
+      (await Account.findOne({ workspaceId, companyId: targetCompanyId, accountCategory: "CASH" }))
+    );
+  }
+  if (normalized === "UPI") {
+    return (
+      (await Account.findOne({ workspaceId, companyId: targetCompanyId, accountCode: "UPI" })) ||
+      (await Account.findOne({ workspaceId, companyId: targetCompanyId, accountCategory: "BANK" })) ||
+      (await Account.findOne({ workspaceId, companyId: targetCompanyId, accountCode: "BANK" })) ||
+      (await Account.findOne({ workspaceId, companyId: targetCompanyId, accountCategory: "CASH" }))
+    );
+  }
+  return (
+    (await Account.findOne({ workspaceId, companyId: targetCompanyId, accountCode: "CASH" })) ||
+    (await Account.findOne({ workspaceId, companyId: targetCompanyId, accountCategory: "CASH" }))
+  );
+};
+
+/**
+ * Resolve Seller Company & Customer strictly using deterministic IDs, GSTIN, or Phone.
+ * NEVER resolves companies or customers by businessName / name (to avoid duplicate-name collisions).
+ */
+const resolveInterCompanyCounterpartyForPayment = async ({
+  workspaceId,
+  buyerCompanyId,
+  supplier,
+  paidBills = [],
+  redeemedCreditNotes = [],
+}) => {
+  const originInvoiceIds = paidBills
+    .map((entry) => entry?.bill?.originSaleInvoiceId)
+    .filter((id) => Boolean(id));
+
+  let originInvoices = [];
+  if (originInvoiceIds.length > 0 && typeof SalesInvoice.find === "function") {
+    originInvoices = await SalesInvoice.find({
+      _id: { $in: originInvoiceIds },
+      isDeleted: { $ne: true },
+    });
+  }
+
+  let sellerCompanyId =
+    paidBills.find((entry) => entry?.bill?.originCompanyId)?.bill?.originCompanyId ||
+    originInvoices.find((inv) => inv?.companyId)?.companyId ||
+    null;
+
+  // Check linked PurchaseReturns from redeemed CreditNotes for deterministic destinationCompanyId
+  if (!sellerCompanyId && Array.isArray(redeemedCreditNotes) && redeemedCreditNotes.length > 0) {
+    const returnIds = redeemedCreditNotes
+      .map((cn) => cn?.sourceReturnId)
+      .filter((id) => Boolean(id));
+    const PurchaseReturnModel = mongoose.models?.PurchaseReturn;
+    if (returnIds.length > 0 && PurchaseReturnModel && typeof PurchaseReturnModel.find === "function") {
+      const prs = await PurchaseReturnModel.find({
+        _id: { $in: returnIds },
+        isDeleted: { $ne: true },
+      })
+        .select("shippingDetails.destinationCompanyId")
+        .lean();
+      sellerCompanyId =
+        prs.find((pr) => pr?.shippingDetails?.destinationCompanyId)?.shippingDetails
+          ?.destinationCompanyId || null;
+    }
+  }
+
+  // Fallback to Company lookup ONLY via GSTIN or 10-digit Phone (never name)
+  if (!sellerCompanyId && supplier && typeof Company.find === "function") {
+    const suppGst = String(supplier.gstNumber || "").trim().toUpperCase();
+    const suppPhone = normalizePhone10(
+      supplier.mobile || supplier.alternateMobile || supplier.phone
+    );
+    if (suppGst || suppPhone.length >= 7) {
+      const candidateCompanies = await Company.find({
+        workspaceId,
+        _id: { $ne: buyerCompanyId },
+        isDeleted: { $ne: true },
+      })
+        .select("_id gstin gstNumber phones phone")
+        .lean();
+
+      const gstMatches = suppGst
+        ? candidateCompanies.filter(
+            (c) =>
+              String(c.gstin || c.gstNumber || "")
+                .trim()
+                .toUpperCase() === suppGst
+          )
+        : [];
+      if (gstMatches.length === 1) {
+        sellerCompanyId = gstMatches[0]._id;
+      } else if (!sellerCompanyId && suppPhone.length >= 7) {
+        const phoneMatches = candidateCompanies.filter(
+          (c) => normalizePhone10(extractCompanyMobile(c)) === suppPhone
+        );
+        if (phoneMatches.length === 1) {
+          sellerCompanyId = phoneMatches[0]._id;
+        }
+      }
+    }
+  }
+
+  if (!sellerCompanyId || String(sellerCompanyId) === String(buyerCompanyId)) {
+    return null;
+  }
+
+  // Resolve Customer in Seller Company strictly via linked SalesInvoice.customerId, GSTIN, or Phone (NEVER by name)
+  let customer = null;
+  const directCustomerId = originInvoices.find((inv) => inv?.customerId)?.customerId || null;
+  if (directCustomerId && typeof Customer.findOne === "function") {
+    customer = await Customer.findOne({
+      _id: directCustomerId,
+      companyId: sellerCompanyId,
+      isDeleted: false,
+    });
+  }
+
+  if (!customer && typeof Company.findById === "function" && typeof Customer.find === "function") {
+    const buyerCompany = await Company.findById(buyerCompanyId)
+      .select("gstin gstNumber phones phone")
+      .lean();
+    const buyerGst = String(buyerCompany?.gstin || buyerCompany?.gstNumber || "")
+      .trim()
+      .toUpperCase();
+    const buyerPhone = normalizePhone10(extractCompanyMobile(buyerCompany));
+
+    if (buyerGst || buyerPhone.length >= 7) {
+      const sellerCustomers = await Customer.find({
+        workspaceId,
+        companyId: sellerCompanyId,
+        isDeleted: false,
+      });
+
+      const gstCustomerMatches = buyerGst
+        ? sellerCustomers.filter(
+            (c) => String(c.gstNumber || "").trim().toUpperCase() === buyerGst
+          )
+        : [];
+      if (gstCustomerMatches.length === 1) {
+        customer = gstCustomerMatches[0];
+      } else if (buyerPhone.length >= 7) {
+        const phoneCustomerMatches = sellerCustomers.filter((c) => {
+          const m1 = normalizePhone10(c.mobile);
+          const m2 = normalizePhone10(c.alternateMobile);
+          return (m1 && m1 === buyerPhone) || (m2 && m2 === buyerPhone);
+        });
+        if (phoneCustomerMatches.length === 1) {
+          customer = phoneCustomerMatches[0];
+        }
+      }
+    }
+  }
+
+  if (!customer) {
+    return null;
+  }
+
+  return {
+    sellerCompanyId,
+    customer,
+    originInvoices,
+  };
+};
+
+const toCreditSettlementMethod = (mode) => {
+  const normalized = String(mode || "").toUpperCase();
+  if (normalized === "CASH") return "Cash";
+  if (normalized === "UPI") return "UPI";
+  if (normalized === "BANK" || normalized === "CHEQUE") return "Bank";
+  return "Other";
+};
+
+/**
+ * Mirror inter-company supplier payments & credit note adjustments into the Seller company's
+ * Customer Ledger (CREDITING customer receivable), CustomerCreditTransaction receivables,
+ * and linked SalesInvoice balances.
+ */
+const syncInterCompanyCustomerLedgerOnPayment = async ({
+  workspaceId,
+  buyerCompanyId,
+  userId,
+  supplier,
+  paidBills = [],
+  paymentLegs = [],
+  redeemedCreditNotes = [],
+  paymentDate = null,
+}) => {
+  if (!Array.isArray(paymentLegs) || paymentLegs.length === 0) return null;
+
+  try {
+    const counterparty = await resolveInterCompanyCounterpartyForPayment({
+      workspaceId,
+      buyerCompanyId,
+      supplier,
+      paidBills,
+      redeemedCreditNotes,
+    });
+
+    if (!counterparty) return null;
+
+    const { sellerCompanyId, customer, originInvoices } = counterparty;
+
+    let customerAccountId = null;
+    try {
+      const { ensureCustomerLedgerAccount } = await import(
+        "../../../parties/customers/services/customerAdvance.service.js"
+      );
+      const customerAccount = await ensureCustomerLedgerAccount(
+        customer,
+        workspaceId,
+        sellerCompanyId,
+        userId
+      );
+      customerAccountId = customerAccount?._id || customer?.ledgerAccountId || null;
+    } catch (acctErr) {
+      console.error(
+        "Inter-company ensureCustomerLedgerAccount failed:",
+        acctErr?.message || acctErr
+      );
+    }
+
+    let offsetReturnAccount = null;
+    const resolveCreditNoteOffsetAccount = async () => {
+      if (offsetReturnAccount) return offsetReturnAccount;
+      offsetReturnAccount =
+        (await Account.findOne({
+          workspaceId,
+          companyId: sellerCompanyId,
+          accountCode: "SALES-RETURNS",
+        })) ||
+        (await Account.findOne({
+          workspaceId,
+          companyId: sellerCompanyId,
+          accountCode: "COGS",
+        })) ||
+        (await Account.findOne({
+          workspaceId,
+          companyId: sellerCompanyId,
+          accountCategory: "EXPENSE",
+        }));
+      return offsetReturnAccount;
+    };
+
+    const parsedDate = paymentDate ? new Date(paymentDate) : new Date();
+    let totalMirroredAmount = 0;
+    let lastVoucherId = null;
+
+    for (const leg of paymentLegs) {
+      const legAmt = Math.round(Number(leg.amount || 0) * 100) / 100;
+      if (legAmt <= 0) continue;
+      totalMirroredAmount = Math.round((totalMirroredAmount + legAmt) * 100) / 100;
+
+      if (!customerAccountId) continue;
+
+      try {
+        if (leg.kind === "CREDIT_NOTE") {
+          const cnOffsetAcc = await resolveCreditNoteOffsetAccount();
+          if (!cnOffsetAcc) continue;
+
+          const jv = await journalVoucherService.createJournalVoucher(workspaceId, sellerCompanyId, userId, {
+            lines: [
+              {
+                accountId: cnOffsetAcc._id.toString(),
+                debit: legAmt,
+                credit: 0,
+                narration: leg.narration || `Customer Credit Note settled against sales invoices`,
+              },
+              {
+                accountId: customerAccountId.toString(),
+                debit: 0,
+                credit: legAmt,
+                narration: leg.narration || `Customer Credit Note adjusted (${customer.name || "Inter-Company"})`,
+              },
+            ],
+            voucherDate: parsedDate,
+            voucherType: VOUCHER_TYPE.CREDIT_NOTE,
+            referenceNumber: leg.referenceNumber || `IC-CN-${Date.now()}`,
+            narration: leg.narration || `Inter-company Credit Note adjustment`,
+            status: VOUCHER_STATUS.POSTED,
+          });
+          if (jv?._id) lastVoucherId = jv._id;
+        } else {
+          const sellerReceiptAcc = await resolveCompanyPaymentAccount(
+            workspaceId,
+            sellerCompanyId,
+            leg.mode
+          );
+          if (!sellerReceiptAcc) continue;
+
+          const jv = await journalVoucherService.createJournalVoucher(workspaceId, sellerCompanyId, userId, {
+            lines: [
+              {
+                accountId: sellerReceiptAcc._id.toString(),
+                debit: legAmt,
+                credit: 0,
+                narration: leg.narration || `Receipt via ${leg.mode || "Cash"} from inter-company customer`,
+              },
+              {
+                accountId: customerAccountId.toString(),
+                debit: 0,
+                credit: legAmt,
+                narration: leg.narration || `Payment received from ${customer.name || "Inter-Company Customer"}`,
+              },
+            ],
+            voucherDate: parsedDate,
+            voucherType: VOUCHER_TYPE.RECEIPT,
+            referenceNumber: leg.referenceNumber || `IC-RCPT-${Date.now()}`,
+            narration: leg.narration || `Inter-company payment receipt via ${leg.mode || "Cash"}`,
+            status: VOUCHER_STATUS.POSTED,
+          });
+          if (jv?._id) lastVoucherId = jv._id;
+        }
+      } catch (jvLegErr) {
+        console.error(
+          "Inter-company customer JV creation failed for leg:",
+          jvLegErr?.message || jvLegErr
+        );
+      }
+    }
+
+    // Settle CustomerCreditTransaction receivables in Company A (controls Customer creditOutstanding)
+    const invoiceMap = new Map((originInvoices || []).map((inv) => [String(inv._id), inv]));
+    const settledInvoiceIds = new Set();
+    const settlementMethod = toCreditSettlementMethod(paymentLegs[0]?.mode);
+    const settlementSummaryNarration =
+      paymentLegs.map((l) => l.narration).filter(Boolean)[0] ||
+      `Inter-company settlement from ${buyerCompanyId}`;
+
+    let totalCreditTxSettled = 0;
+    let remainingToSettle = totalMirroredAmount;
+
+    if (remainingToSettle > 0 && typeof CustomerCreditTransaction?.find === "function") {
+      const creditQuery = CustomerCreditTransaction.find({
+        workspaceId,
+        companyId: sellerCompanyId,
+        customerId: customer._id,
+        status: { $in: ["PENDING", "PARTIAL"] },
+        balanceDue: { $gt: 0 },
+      });
+      const openCreditTxs =
+        creditQuery && typeof creditQuery.sort === "function"
+          ? await creditQuery.sort({ createdAt: 1 })
+          : await creditQuery;
+
+      const settleCreditTx = async (creditTx, maxAmt) => {
+        const currentDue = Math.round(Number(creditTx?.balanceDue || 0) * 100) / 100;
+        const deduct = Math.min(currentDue, Math.round(Number(maxAmt || 0) * 100) / 100);
+        if (deduct <= 0.001) return 0;
+
+        const nextPaid = Math.round((Number(creditTx.paidAmount || 0) + deduct) * 100) / 100;
+        const nextDue = Math.max(0, Math.round((currentDue - deduct) * 100) / 100);
+        const isSettled = nextDue <= 0.01;
+
+        creditTx.paidAmount = nextPaid;
+        creditTx.balanceDue = isSettled ? 0 : nextDue;
+        creditTx.status = isSettled ? "SETTLED" : "PARTIAL";
+        creditTx.settlements = creditTx.settlements || [];
+        creditTx.settlements.push({
+          settledAmount: deduct,
+          settledDate: parsedDate,
+          paymentMethod: settlementMethod,
+          journalVoucherId: lastVoucherId || null,
+          narration: settlementSummaryNarration,
+          createdBy: userId || null,
+        });
+        await creditTx.save();
+
+        // Sync SalesInvoice referenced by this credit transaction
+        if (creditTx.invoiceId) {
+          const invKey = String(creditTx.invoiceId);
+          let invDoc = invoiceMap.get(invKey);
+          if (!invDoc && typeof SalesInvoice.findById === "function") {
+            invDoc = await SalesInvoice.findById(creditTx.invoiceId);
+          }
+          if (invDoc && typeof invDoc.save === "function") {
+            const nextInvPaid = Math.min(
+              Number(invDoc.grandTotal || creditTx.invoiceAmount || nextPaid),
+              Math.max(
+                nextPaid,
+                Math.round((Number(invDoc.creditPaidAmount || 0) + deduct) * 100) / 100
+              )
+            );
+            invDoc.creditPaidAmount = nextInvPaid;
+            if (isSettled || nextInvPaid >= Number(invDoc.grandTotal || 0) - 0.01) {
+              invDoc.creditStatus = "SETTLED";
+              invDoc.status = "Paid";
+            } else if (nextInvPaid > 0) {
+              invDoc.creditStatus = "PARTIAL";
+            }
+            await invDoc.save();
+            settledInvoiceIds.add(invKey);
+          }
+        }
+
+        totalCreditTxSettled = Math.round((totalCreditTxSettled + deduct) * 100) / 100;
+        return deduct;
+      };
+
+      // Pass 1: Match explicitly linked origin SalesInvoices first
+      if (Array.isArray(openCreditTxs) && openCreditTxs.length > 0) {
+        for (const entry of paidBills) {
+          if (remainingToSettle <= 0.001) break;
+          const originInvId = entry?.bill?.originSaleInvoiceId;
+          if (!originInvId || Number(entry.amountAllocated || 0) <= 0) continue;
+
+          const invDoc = invoiceMap.get(String(originInvId));
+          const matchingTx = openCreditTxs.find(
+            (tx) =>
+              Number(tx.balanceDue || 0) > 0.001 &&
+              (String(tx.invoiceId) === String(originInvId) ||
+                (invDoc?.creditTransactionId &&
+                  String(tx._id) === String(invDoc.creditTransactionId)))
+          );
+          if (!matchingTx) continue;
+
+          const applied = await settleCreditTx(
+            matchingTx,
+            Math.min(Number(entry.amountAllocated), remainingToSettle)
+          );
+          remainingToSettle = Math.max(0, Math.round((remainingToSettle - applied) * 100) / 100);
+        }
+
+        // Pass 2: Settle remaining open CustomerCreditTransactions FIFO (covers manual bills without originSaleInvoiceId)
+        for (const tx of openCreditTxs) {
+          if (remainingToSettle <= 0.001) break;
+          if (Number(tx.balanceDue || 0) <= 0.001) continue;
+          const applied = await settleCreditTx(tx, remainingToSettle);
+          remainingToSettle = Math.max(0, Math.round((remainingToSettle - applied) * 100) / 100);
+        }
+      }
+    }
+
+    // Pass 3: Update any remaining linked origin SalesInvoices that didn't have a CustomerCreditTransaction
+    if (Array.isArray(originInvoices) && originInvoices.length > 0) {
+      for (const entry of paidBills) {
+        const originInvId = entry?.bill?.originSaleInvoiceId;
+        if (!originInvId || entry.amountAllocated <= 0) continue;
+        if (settledInvoiceIds.has(String(originInvId))) continue;
+        const invDoc = invoiceMap.get(String(originInvId));
+        if (!invDoc || typeof invDoc.save !== "function") continue;
+
+        const nextPaid = Math.min(
+          Number(invDoc.grandTotal || 0),
+          Math.round((Number(invDoc.creditPaidAmount || 0) + Number(entry.amountAllocated)) * 100) / 100
+        );
+        invDoc.creditPaidAmount = nextPaid;
+        if (nextPaid >= Number(invDoc.grandTotal || 0) - 0.01) {
+          invDoc.creditStatus = "SETTLED";
+          invDoc.status = "Paid";
+        } else if (nextPaid > 0) {
+          invDoc.creditStatus = "PARTIAL";
+        }
+        await invDoc.save();
+      }
+    }
+
+    // Keep cached Customer.creditOutstanding in sync if persisted
+    if (
+      totalCreditTxSettled > 0 &&
+      typeof customer.save === "function" &&
+      customer.creditOutstanding !== undefined
+    ) {
+      customer.creditOutstanding = Math.max(
+        0,
+        Math.round((Number(customer.creditOutstanding || 0) - totalCreditTxSettled) * 100) / 100
+      );
+      await customer.save();
+    }
+
+    return { sellerCompanyId, customerId: customer._id, settledCreditAmount: totalCreditTxSettled };
+  } catch (mirrorErr) {
+    console.warn(
+      "Inter-company customer ledger sync skipped/failed:",
+      mirrorErr?.message || mirrorErr
+    );
+    return null;
+  }
 };
 
 const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => {
@@ -854,29 +1361,7 @@ const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => 
   const hasCreditNotes = Array.isArray(creditNoteIds) && creditNoteIds.length > 0;
   const isCreditNoteMode = paymentMode === "CREDIT_NOTE" || hasCreditNotes;
 
-  const getAccountForMode = async (mode) => {
-    const normalized = String(mode || "").toUpperCase();
-    if (normalized === "BANK" || normalized === "CHEQUE") {
-      return (
-        (await Account.findOne({ workspaceId, companyId, accountCode: "BANK" })) ||
-        (await Account.findOne({ workspaceId, companyId, accountCategory: "BANK" })) ||
-        (await Account.findOne({ workspaceId, companyId, accountCode: "CASH" })) ||
-        (await Account.findOne({ workspaceId, companyId, accountCategory: "CASH" }))
-      );
-    }
-    if (normalized === "UPI") {
-      return (
-        (await Account.findOne({ workspaceId, companyId, accountCode: "UPI" })) ||
-        (await Account.findOne({ workspaceId, companyId, accountCategory: "BANK" })) ||
-        (await Account.findOne({ workspaceId, companyId, accountCode: "BANK" })) ||
-        (await Account.findOne({ workspaceId, companyId, accountCategory: "CASH" }))
-      );
-    }
-    return (
-      (await Account.findOne({ workspaceId, companyId, accountCode: "CASH" })) ||
-      (await Account.findOne({ workspaceId, companyId, accountCategory: "CASH" }))
-    );
-  };
+  const getAccountForMode = (mode) => resolveCompanyPaymentAccount(workspaceId, companyId, mode);
 
   let paymentAccount = null;
   if (!isCreditNoteMode || hasCreditNotes) {
@@ -893,6 +1378,7 @@ const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => 
 
   let actualTotalAllocated = 0;
   const allocatedBillNos = [];
+  const paidBills = [];
   
   // 1. Update Each Bill
   for (const alloc of allocations) {
@@ -902,6 +1388,7 @@ const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => 
     if (!bill) continue;
 
     actualTotalAllocated += alloc.amountPaid;
+    paidBills.push({ bill, amountAllocated: Number(alloc.amountPaid) });
     if (bill.purchaseBillNo) {
       allocatedBillNos.push(bill.purchaseBillNo);
     }
@@ -926,6 +1413,8 @@ const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => 
 
   // 2. Process Settlement based on Payment Mode or Multi-Method Split
   const redeemedNoteNumbers = [];
+  const redeemedNoteDocs = [];
+  const mirrorPaymentLegs = [];
 
   // Shared helper: redeem supplier Credit Notes and DEBIT supplier payable account
   const redeemCreditNotesAndDebitSupplier = async (maxToRedeem, { requireFound = false } = {}) => {
@@ -986,6 +1475,14 @@ const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => 
 
       await cn.save();
       redeemedNoteNumbers.push(cn.creditNoteNo);
+      redeemedNoteDocs.push(cn);
+      mirrorPaymentLegs.push({
+        kind: "CREDIT_NOTE",
+        mode: "CREDIT_NOTE",
+        amount: Number(deduct),
+        referenceNumber: cn.creditNoteNo,
+        narration: `Credit Note #${cn.creditNoteNo} adjusted against Purchase Bills (${allocatedBillNos.join(", ")})`,
+      });
       remainingToRedeem = Math.round((remainingToRedeem - deduct) * 100) / 100;
 
       // Debit Supplier Payable account (reduces CR payable balance) and Credit COGS/Return offset
@@ -1082,6 +1579,13 @@ const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => 
           narration: narration || `Bulk Payment (Cash portion) to supplier (${allocations.length} bills)`,
           status: VOUCHER_STATUS.POSTED,
         });
+        mirrorPaymentLegs.push({
+          kind: "PAYMENT",
+          mode: "CASH",
+          amount: Number(effectiveCash),
+          referenceNumber: referenceNumber || `BULK-CASH-${Date.now()}`,
+          narration: narration || `Inter-company receipt via Cash (${allocatedBillNos.join(", ")})`,
+        });
         remainingAllocatable = Math.max(0, Math.round((remainingAllocatable - effectiveCash) * 100) / 100);
       }
     }
@@ -1112,6 +1616,13 @@ const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => 
           narration: narration || `Bulk Payment (UPI portion) to supplier (${allocations.length} bills)`,
           status: VOUCHER_STATUS.POSTED,
         });
+        mirrorPaymentLegs.push({
+          kind: "PAYMENT",
+          mode: "UPI",
+          amount: Number(effectiveUpi),
+          referenceNumber: referenceNumber || `BULK-UPI-${Date.now()}`,
+          narration: narration || `Inter-company receipt via UPI (${allocatedBillNos.join(", ")})`,
+        });
         remainingAllocatable = Math.max(0, Math.round((remainingAllocatable - effectiveUpi) * 100) / 100);
       }
     }
@@ -1141,6 +1652,13 @@ const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => 
           referenceNumber: referenceNumber || `BULK-BANK-${Date.now()}`,
           narration: narration || `Bulk Payment (Bank/Cheque portion) to supplier (${allocations.length} bills)`,
           status: VOUCHER_STATUS.POSTED,
+        });
+        mirrorPaymentLegs.push({
+          kind: "PAYMENT",
+          mode: "BANK",
+          amount: Number(effectiveBank),
+          referenceNumber: referenceNumber || `BULK-BANK-${Date.now()}`,
+          narration: narration || `Inter-company receipt via Bank/Cheque (${allocatedBillNos.join(", ")})`,
         });
       }
     }
@@ -1179,6 +1697,13 @@ const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => 
           narration: narration || `Bulk Payment balance made to supplier (${allocations.length} bills)`,
           status: VOUCHER_STATUS.POSTED,
         });
+        mirrorPaymentLegs.push({
+          kind: "PAYMENT",
+          mode: paymentMode === "CREDIT_NOTE" ? "CASH" : paymentMode || "CASH",
+          amount: Number(remainingToRedeem),
+          referenceNumber: referenceNumber || `BULK-${Date.now()}`,
+          narration: narration || `Inter-company payment balance received (${allocatedBillNos.join(", ")})`,
+        });
       }
     }
   } else {
@@ -1206,7 +1731,25 @@ const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => 
       narration: narration || `Bulk Payment made to supplier (${allocations.length} bills)`,
       status: VOUCHER_STATUS.POSTED,
     });
+    mirrorPaymentLegs.push({
+      kind: "PAYMENT",
+      mode: paymentMode || "CASH",
+      amount: Number(actualTotalAllocated),
+      referenceNumber: referenceNumber || `BULK-${Date.now()}`,
+      narration: narration || `Inter-company receipt via ${paymentMode || "Cash"} (${allocatedBillNos.join(", ")})`,
+    });
   }
+
+  await syncInterCompanyCustomerLedgerOnPayment({
+    workspaceId,
+    buyerCompanyId: companyId,
+    userId,
+    supplier,
+    paidBills,
+    paymentLegs: mirrorPaymentLegs,
+    redeemedCreditNotes: redeemedNoteDocs,
+    paymentDate,
+  });
 
   return {
     success: true,
