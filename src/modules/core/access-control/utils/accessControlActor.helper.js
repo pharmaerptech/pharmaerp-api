@@ -101,7 +101,6 @@ export const assertActorCanAssignRoleIds = async ({
       actorIsOwner: Boolean(actor?.isOwner),
       actorWorkAccess: actor?.actorWorkAccess,
       actorPermissions: actor?.actorPermissions || [],
-      targetWorkModes: targetWorkAccess.allowedWorkModes,
       targetWorkLevel: targetWorkAccess.highestWorkLevel,
       targetPermissions: role.permissions || [],
       targetRoleCode: role.code,

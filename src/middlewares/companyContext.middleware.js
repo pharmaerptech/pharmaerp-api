@@ -8,10 +8,10 @@ import { COMPANY_STATUS } from "../modules/organization/companies/constants/comp
 
 const getCompanyIdFromRequest = (req) => {
   return (
-    req.headers["x-company-id"] ||
     req.params.companyId ||
     req.query.companyId ||
     req.body.companyId ||
+    req.headers["x-company-id"] ||
     null
   );
 };
@@ -23,13 +23,17 @@ const companyContextMiddleware = asyncHandler(async (req, res, next) => {
     throw new ApiError(400, "Workspace context is required");
   }
 
-  // If request is from Workspace Level (or explicit "all" scope) and no specific company is selected
-  const isWorkspaceLevel =
-    req.headers["x-work-level"] === "workspace" ||
-    req.query.scope === "workspace";
+  // In Business scope (or legacy workspace scope), allow multi-company queries when companyId is omitted or "all"
+  const workLevelHeader = String(req.headers["x-work-level"] || "").toLowerCase();
+  const scopeQuery = String(req.query.scope || "").toLowerCase();
+  const isBusinessLevel =
+    workLevelHeader === "business" ||
+    workLevelHeader === "workspace" ||
+    scopeQuery === "business" ||
+    scopeQuery === "workspace";
 
   if (!companyId || companyId === "all" || companyId === "undefined" || companyId === "null") {
-    if (isWorkspaceLevel) {
+    if (isBusinessLevel) {
       req.company = null;
       req.companyId = null;
       return next();

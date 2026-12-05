@@ -2,7 +2,8 @@ import { Router } from "express";
 
 import validate from "../../../../middlewares/validate.middleware.js";
 import authMiddleware from "../../../../middlewares/auth.middleware.js";
-import { requireMethodWorkAccess } from "../../../../middlewares/workAccess.middleware.js";
+import { requireMethodPermission } from "../../../../middlewares/workAccess.middleware.js";
+import { PERMISSIONS } from "../../../core/access-control/constants/permission.constant.js";
 
 import {
   renewSubscription,
@@ -30,7 +31,15 @@ import {
 const router = Router();
 
 router.use(authMiddleware);
-router.use(requireMethodWorkAccess({ minLevel: "workspace" }));
+router.use(
+  requireMethodPermission({
+    minLevel: "business",
+    view: PERMISSIONS.SUBSCRIPTION_VIEW,
+    create: PERMISSIONS.SUBSCRIPTION_UPDATE,
+    update: PERMISSIONS.SUBSCRIPTION_UPDATE,
+    delete: PERMISSIONS.SUBSCRIPTION_UPDATE,
+  }),
+);
 
 router.post("/renew", validate(renewSubscriptionSchema), renewSubscription);
 

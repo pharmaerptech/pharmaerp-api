@@ -3,10 +3,7 @@
 import Joi from "joi";
 
 import { ROLE_STATUS } from "../constants/role.constant.js";
-import {
-  VALID_WORK_MODES,
-  WORK_LEVELS,
-} from "../utils/workAccess.helper.js";
+import { WORK_LEVELS } from "../utils/workAccess.helper.js";
 import { ALL_PERMISSIONS } from "../constants/permission.constant.js";
 
 const objectId = Joi.string()
@@ -15,6 +12,13 @@ const objectId = Joi.string()
   .messages({
     "string.pattern.base": "Invalid id",
   });
+
+const ALLOWED_INPUT_LEVELS = [
+  ...Object.values(WORK_LEVELS),
+  "workspace",
+  "company",
+  "branch",
+];
 
 export const createRoleSchema = Joi.object({
   name: Joi.string().trim().min(2).max(80).required(),
@@ -32,14 +36,13 @@ export const createRoleSchema = Joi.object({
 
   description: Joi.string().trim().max(500).allow(null, "").optional(),
 
-  workModes: Joi.array()
-    .items(Joi.string().valid(...VALID_WORK_MODES))
-    .min(1)
-    .unique()
-    .optional(),
+  // Ignore legacy field gracefully if submitted by cached clients
+  workModes: Joi.any().strip(),
 
   workLevel: Joi.string()
-    .valid(...Object.values(WORK_LEVELS))
+    .trim()
+    .lowercase()
+    .valid(...ALLOWED_INPUT_LEVELS)
     .optional(),
 
   permissions: Joi.array()
@@ -53,14 +56,12 @@ export const updateRoleSchema = Joi.object({
 
   description: Joi.string().trim().max(500).allow(null, "").optional(),
 
-  workModes: Joi.array()
-    .items(Joi.string().valid(...VALID_WORK_MODES))
-    .min(1)
-    .unique()
-    .optional(),
+  workModes: Joi.any().strip(),
 
   workLevel: Joi.string()
-    .valid(...Object.values(WORK_LEVELS))
+    .trim()
+    .lowercase()
+    .valid(...ALLOWED_INPUT_LEVELS)
     .optional(),
 
   permissions: Joi.array()

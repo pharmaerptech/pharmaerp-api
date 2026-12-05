@@ -3,7 +3,8 @@ import { Router } from "express";
 import authMiddleware from "../../../../middlewares/auth.middleware.js";
 import workspaceContextMiddleware from "../../../../middlewares/workspaceContext.middleware.js";
 import companyContextMiddleware from "../../../../middlewares/companyContext.middleware.js";
-import { requireMethodWorkAccess } from "../../../../middlewares/workAccess.middleware.js";
+import { requireMethodPermission } from "../../../../middlewares/workAccess.middleware.js";
+import { PERMISSIONS } from "../../../core/access-control/constants/permission.constant.js";
 import validate from "../../../../middlewares/validate.middleware.js";
 
 import {
@@ -27,7 +28,15 @@ const router = Router();
 router.use(authMiddleware);
 router.use(workspaceContextMiddleware);
 router.use(companyContextMiddleware);
-router.use(requireMethodWorkAccess({ minLevel: "company" }));
+router.use(
+  requireMethodPermission({
+    minLevel: "business",
+    view: PERMISSIONS.ACCOUNT_GROUP_VIEW,
+    create: PERMISSIONS.ACCOUNT_GROUP_CREATE,
+    update: PERMISSIONS.ACCOUNT_GROUP_UPDATE,
+    delete: PERMISSIONS.ACCOUNT_GROUP_DELETE,
+  }),
+);
 
 // CRUD
 router.post("/", validate(createAccountGroupSchema), createAccountGroup);

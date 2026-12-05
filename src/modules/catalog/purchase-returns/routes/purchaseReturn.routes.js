@@ -2,6 +2,9 @@ import { Router } from "express";
 import authMiddleware from "../../../../middlewares/auth.middleware.js";
 import workspaceContextMiddleware from "../../../../middlewares/workspaceContext.middleware.js";
 import companyContextMiddleware from "../../../../middlewares/companyContext.middleware.js";
+import permissionMiddleware from "../../../../middlewares/permission.middleware.js";
+import { requireMethodPermission } from "../../../../middlewares/workAccess.middleware.js";
+import { PERMISSIONS } from "../../../core/access-control/constants/permission.constant.js";
 import validate from "../../../../middlewares/validate.middleware.js";
 
 import {
@@ -30,6 +33,15 @@ const router = Router();
 router.use(authMiddleware);
 router.use(workspaceContextMiddleware);
 router.use(companyContextMiddleware);
+router.use(
+  requireMethodPermission({
+    minLevel: "store",
+    view: PERMISSIONS.PURCHASE_RETURN_VIEW,
+    create: [PERMISSIONS.PURCHASE_RETURN_CREATE, PERMISSIONS.PURCHASE_RETURN_UPDATE],
+    update: PERMISSIONS.PURCHASE_RETURN_UPDATE,
+    delete: PERMISSIONS.PURCHASE_RETURN_DELETE,
+  }),
+);
 
 // Get eligible batches with FIFO inflow details
 router.get(
@@ -41,6 +53,7 @@ router.get(
 // Create purchase return
 router.post(
   "/",
+  permissionMiddleware(PERMISSIONS.PURCHASE_RETURN_CREATE),
   validate(createPurchaseReturnSchema),
   createPurchaseReturn
 );

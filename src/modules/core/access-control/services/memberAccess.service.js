@@ -185,7 +185,6 @@ const getMemberAccess = async (
   const roleWithWorkAccess = activeRole
     ? {
         ...activeRole,
-        workModes: workAccess.allowedWorkModes,
         workLevel: workAccess.highestWorkLevel,
         allowedWorkLevels: workAccess.allowedWorkLevels,
         workAccess,

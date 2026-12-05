@@ -2,9 +2,11 @@ import { Router } from "express";
 
 import validate from "../../../../middlewares/validate.middleware.js";
 import authMiddleware from "../../../../middlewares/auth.middleware.js";
+import permissionMiddleware from "../../../../middlewares/permission.middleware.js";
 import workAccessMiddleware, {
   requireWorkAccess,
 } from "../../../../middlewares/workAccess.middleware.js";
+import { PERMISSIONS } from "../../../core/access-control/constants/permission.constant.js";
 
 import {
   createWorkspace,
@@ -63,14 +65,7 @@ router.post(
 router.use(authMiddleware);
 
 const bootSafeWorkspaceRead = workAccessMiddleware({ allowBootDiscovery: true });
-const workspaceViewOrOp = requireWorkAccess({
-  minLevel: "workspace",
-  modes: ["view", "operation"],
-});
-const workspaceOperationOnly = requireWorkAccess({
-  minLevel: "workspace",
-  modes: ["operation"],
-});
+const businessAccess = requireWorkAccess({ minLevel: "business" });
 
 router.post("/", validate(createWorkspaceSchema), createWorkspace);
 
@@ -78,32 +73,41 @@ router.get("/", getMyWorkspaces);
 
 router.post(
   "/:workspaceId/invitations",
-  workspaceOperationOnly,
+  businessAccess,
+  permissionMiddleware(PERMISSIONS.WORKSPACE_MEMBER_CREATE),
   validate(inviteWorkspaceMemberSchema),
   inviteWorkspaceMember,
 );
 
 router.get("/user-inbox/invitations", getIncomingUserInvitations);
 
-router.get("/:workspaceId/invitations", workspaceViewOrOp, getWorkspaceInvitations);
+router.get(
+  "/:workspaceId/invitations",
+  businessAccess,
+  permissionMiddleware(PERMISSIONS.WORKSPACE_MEMBER_VIEW),
+  getWorkspaceInvitations,
+);
 
 router.patch(
   "/:workspaceId/invitations/:invitationId",
-  workspaceOperationOnly,
+  businessAccess,
+  permissionMiddleware(PERMISSIONS.WORKSPACE_MEMBER_UPDATE),
   validate(updateWorkspaceInvitationSchema),
   updateWorkspaceInvitation,
 );
 
 router.post(
   "/:workspaceId/invitations/:invitationId/resend",
-  workspaceOperationOnly,
+  businessAccess,
+  permissionMiddleware(PERMISSIONS.WORKSPACE_MEMBER_CREATE),
   validate(resendWorkspaceInvitationSchema),
   resendWorkspaceInvitation,
 );
 
 router.patch(
   "/:workspaceId/invitations/:invitationId/cancel",
-  workspaceOperationOnly,
+  businessAccess,
+  permissionMiddleware(PERMISSIONS.WORKSPACE_MEMBER_DELETE),
   validate(cancelWorkspaceInvitationSchema),
   cancelWorkspaceInvitation,
 );
@@ -121,39 +125,54 @@ router.get("/:workspaceId", bootSafeWorkspaceRead, getWorkspaceById);
 
 router.patch(
   "/:workspaceId",
-  workspaceOperationOnly,
+  businessAccess,
+  permissionMiddleware(PERMISSIONS.WORKSPACE_UPDATE),
   validate(updateWorkspaceSchema),
   updateWorkspace,
 );
 
-router.delete("/:workspaceId", workspaceOperationOnly, deleteWorkspace);
+router.delete(
+  "/:workspaceId",
+  businessAccess,
+  permissionMiddleware(PERMISSIONS.WORKSPACE_DELETE),
+  deleteWorkspace,
+);
 
-router.get("/:workspaceId/members", workspaceViewOrOp, getWorkspaceMembers);
+router.get(
+  "/:workspaceId/members",
+  businessAccess,
+  permissionMiddleware(PERMISSIONS.WORKSPACE_MEMBER_VIEW),
+  getWorkspaceMembers,
+);
 
 router.post(
   "/:workspaceId/members/direct-create",
-  workspaceOperationOnly,
+  businessAccess,
+  permissionMiddleware(PERMISSIONS.WORKSPACE_MEMBER_CREATE),
   validate(directCreateWorkspaceMemberSchema),
   directCreateWorkspaceMember,
 );
 
 router.post(
   "/:workspaceId/members/:memberUserId/reset-password",
-  workspaceOperationOnly,
+  businessAccess,
+  permissionMiddleware(PERMISSIONS.WORKSPACE_MEMBER_UPDATE),
   validate(resetMemberPasswordSchema),
   resetMemberPassword,
 );
 
 router.patch(
   "/:workspaceId/members/:memberUserId/status",
-  workspaceOperationOnly,
+  businessAccess,
+  permissionMiddleware(PERMISSIONS.WORKSPACE_MEMBER_UPDATE),
   validate(updateWorkspaceMemberStatusSchema),
   updateWorkspaceMemberStatus,
 );
 
 router.delete(
   "/:workspaceId/members/:memberUserId",
-  workspaceOperationOnly,
+  businessAccess,
+  permissionMiddleware(PERMISSIONS.WORKSPACE_MEMBER_DELETE),
   removeWorkspaceMember,
 );
 

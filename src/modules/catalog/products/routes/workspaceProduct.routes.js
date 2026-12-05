@@ -31,9 +31,8 @@ import {
 } from "../validations/workspaceProduct.validation.js";
 
 import companyContextMiddleware from "../../../../middlewares/companyContext.middleware.js";
-import workAccessMiddleware, {
-  getMethodAwareModes,
-} from "../../../../middlewares/workAccess.middleware.js";
+import workAccessMiddleware from "../../../../middlewares/workAccess.middleware.js";
+import { PERMISSIONS } from "../../../core/access-control/constants/permission.constant.js";
 import uploadFile from "../../../../middlewares/upload.middleware.js";
 
 const router = Router();
@@ -48,9 +47,8 @@ router.use(
       req.method === "DELETE" ||
       req.path.startsWith("/import") ||
       req.path === "/detect"
-        ? "company"
-        : "branch",
-    modes: getMethodAwareModes(req),
+        ? "business"
+        : "store",
   })),
 );
 
@@ -60,7 +58,7 @@ router.use(
 // ---------------------
 router.post(
   "/detect",
-  permissionMiddleware("catalog:product:create"),
+  permissionMiddleware(PERMISSIONS.PRODUCT_CREATE),
   uploadFile.single("file"),
   detectInventoryProducts,
 );
@@ -71,7 +69,7 @@ router.post(
 // ---------------------
 router.post(
   "/import",
-  permissionMiddleware("catalog:product:create"),
+  permissionMiddleware(PERMISSIONS.PRODUCT_CREATE),
   uploadFile.single("file"),
   importWorkspaceProducts,
 );
@@ -82,7 +80,7 @@ router.post(
 // ---------------------
 router.post(
   "/import-gst",
-  permissionMiddleware("catalog:product:create"),
+  permissionMiddleware(PERMISSIONS.PRODUCT_CREATE),
   uploadFile.single("file"),
   importWorkspaceProductsGst,
 );
@@ -92,6 +90,7 @@ router.post(
 // ---------------------
 router.get(
   "/",
+  permissionMiddleware([PERMISSIONS.PRODUCT_VIEW, PERMISSIONS.STOCK_VIEW]),
   validate(getWorkspaceProductsQuerySchema, "query"),
   getWorkspaceProducts,
 );
@@ -103,6 +102,7 @@ router.get(
 // ---------------------
 router.get(
   "/search",
+  permissionMiddleware([PERMISSIONS.PRODUCT_VIEW, PERMISSIONS.STOCK_VIEW]),
   validate(searchBeforeCreateQuerySchema, "query"),
   searchBeforeCreateWorkspaceProduct,
 );
@@ -112,6 +112,7 @@ router.get(
 // ---------------------
 router.get(
   "/code/:productCode",
+  permissionMiddleware([PERMISSIONS.PRODUCT_VIEW, PERMISSIONS.STOCK_VIEW]),
   validate(workspaceProductCodeParamSchema, "params"),
   getWorkspaceProductByCode,
 );
@@ -121,6 +122,7 @@ router.get(
 // ---------------------
 router.get(
   "/:productId",
+  permissionMiddleware([PERMISSIONS.PRODUCT_VIEW, PERMISSIONS.STOCK_VIEW]),
   validate(workspaceProductIdParamSchema, "params"),
   getWorkspaceProductById,
 );
@@ -130,7 +132,7 @@ router.get(
 // ---------------------
 router.post(
   "/",
-  permissionMiddleware("catalog:product:create"),
+  permissionMiddleware(PERMISSIONS.PRODUCT_CREATE),
   validate(createWorkspaceProductSchema),
   createWorkspaceProduct,
 );
@@ -140,7 +142,7 @@ router.post(
 // ---------------------
 router.patch(
   "/:productId",
-  permissionMiddleware("catalog:product:update"),
+  permissionMiddleware(PERMISSIONS.PRODUCT_UPDATE),
   validate(workspaceProductIdParamSchema, "params"),
   validate(updateWorkspaceProductSchema),
   updateWorkspaceProduct,
@@ -151,7 +153,7 @@ router.patch(
 // ---------------------
 router.delete(
   "/:productId",
-  permissionMiddleware("catalog:product:delete"),
+  permissionMiddleware(PERMISSIONS.PRODUCT_DELETE),
   validate(workspaceProductIdParamSchema, "params"),
   deleteWorkspaceProduct,
 );
@@ -161,6 +163,12 @@ router.delete(
 // ---------------------
 router.post(
   "/workspace-product/batches/query",
+  permissionMiddleware([
+    PERMISSIONS.PRODUCT_VIEW,
+    PERMISSIONS.STOCK_VIEW,
+    PERMISSIONS.SALE_CREATE,
+    PERMISSIONS.BILL_CREATE,
+  ]),
   getProductFacilityBatchesByQueryV2,
 );
 
@@ -169,6 +177,11 @@ router.post(
 // ---------------------
 router.post(
   "/workspace-product/batches/move-to-scrap-bin",
+  permissionMiddleware([
+    PERMISSIONS.STOCK_UPDATE,
+    PERMISSIONS.INVENTORY_UPDATE,
+    PERMISSIONS.PRODUCT_UPDATE,
+  ]),
   moveBatchesToScrapBin,
 );
 
@@ -177,6 +190,11 @@ router.post(
 // ---------------------
 router.post(
   "/workspace-product/stock-adjustments/expired-broken",
+  permissionMiddleware([
+    PERMISSIONS.STOCK_UPDATE,
+    PERMISSIONS.INVENTORY_UPDATE,
+    PERMISSIONS.PRODUCT_UPDATE,
+  ]),
   addExpiredBrokenStock,
 );
 

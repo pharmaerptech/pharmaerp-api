@@ -3,7 +3,9 @@ import { Router } from "express";
 import authMiddleware from "../../../../middlewares/auth.middleware.js";
 import workspaceContextMiddleware from "../../../../middlewares/workspaceContext.middleware.js";
 import companyContextMiddleware from "../../../../middlewares/companyContext.middleware.js";
-import { requireMethodWorkAccess } from "../../../../middlewares/workAccess.middleware.js";
+import permissionMiddleware from "../../../../middlewares/permission.middleware.js";
+import { requireMethodPermission } from "../../../../middlewares/workAccess.middleware.js";
+import { PERMISSIONS } from "../../../core/access-control/constants/permission.constant.js";
 import validate from "../../../../middlewares/validate.middleware.js";
 
 import {
@@ -31,10 +33,27 @@ const router = Router();
 router.use(authMiddleware);
 router.use(workspaceContextMiddleware);
 router.use(companyContextMiddleware);
-router.use(requireMethodWorkAccess({ minLevel: "company" }));
+router.use(
+  requireMethodPermission({
+    minLevel: "business",
+    view: PERMISSIONS.JOURNAL_VOUCHER_VIEW,
+    create: [
+      PERMISSIONS.JOURNAL_VOUCHER_CREATE,
+      PERMISSIONS.JOURNAL_VOUCHER_POST,
+      PERMISSIONS.JOURNAL_VOUCHER_UPDATE,
+    ],
+    update: PERMISSIONS.JOURNAL_VOUCHER_UPDATE,
+    delete: PERMISSIONS.JOURNAL_VOUCHER_DELETE,
+  }),
+);
 
 // Routes
-router.post("/", validate(createVoucherSchema), createVoucher);
+router.post(
+  "/",
+  permissionMiddleware(PERMISSIONS.JOURNAL_VOUCHER_CREATE),
+  validate(createVoucherSchema),
+  createVoucher,
+);
 router.get("/", validate(getVouchersQuerySchema, "query"), getVouchers);
 
 router.get(
@@ -52,30 +71,47 @@ router.patch(
 
 router.post(
   "/:voucherId/post",
+  permissionMiddleware(PERMISSIONS.JOURNAL_VOUCHER_POST),
   validate(voucherIdParamSchema, "params"),
   postVoucher,
 );
 
 router.post(
   "/:voucherId/cancel",
+  permissionMiddleware([
+    PERMISSIONS.JOURNAL_VOUCHER_UPDATE,
+    PERMISSIONS.JOURNAL_VOUCHER_DELETE,
+  ]),
   validate(voucherIdParamSchema, "params"),
   cancelVoucher,
 );
 
 router.post(
   "/:voucherId/submit-approval",
+  permissionMiddleware([
+    PERMISSIONS.JOURNAL_VOUCHER_CREATE,
+    PERMISSIONS.JOURNAL_VOUCHER_UPDATE,
+  ]),
   validate(voucherIdParamSchema, "params"),
   submitApproval,
 );
 
 router.post(
   "/:voucherId/approve",
+  permissionMiddleware([
+    PERMISSIONS.JOURNAL_VOUCHER_POST,
+    PERMISSIONS.JOURNAL_VOUCHER_UPDATE,
+  ]),
   validate(voucherIdParamSchema, "params"),
   approveVoucher,
 );
 
 router.post(
   "/:voucherId/reverse",
+  permissionMiddleware([
+    PERMISSIONS.JOURNAL_VOUCHER_POST,
+    PERMISSIONS.JOURNAL_VOUCHER_UPDATE,
+  ]),
   validate(voucherIdParamSchema, "params"),
   reverseVoucher,
 );

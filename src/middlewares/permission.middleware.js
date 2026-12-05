@@ -131,7 +131,10 @@ const permissionMiddleware = (permissions, options = {}) => {
 
         // Dynamic branch-specific role override (level hierarchy stays capped by primaryRole)
         const activeBranchId =
-          req.branchId || req.branch?._id || getScopedId(req, "branchId");
+          req.branchId ||
+          req.branch?._id ||
+          req.headers?.["x-branch-id"] ||
+          getScopedId(req, "branchId");
 
         if (activeBranchId) {
           const accessRecord =
