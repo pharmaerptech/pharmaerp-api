@@ -1371,16 +1371,53 @@ export const projectPurchaseReturnToSalesReturn = async (pr, companyId, workspac
     };
   }
 
-  // 3. Resolve Original Sale Bill in current company
+  // 3. Resolve Original Sale Bill in current company (prefer PurchaseBill.originSaleInvoiceId, then invoiceNo)
   let originalInvoiceNo = "—";
   let originalInvoiceId = null;
+
+  const candidatePbIds = [
+    ...new Set(
+      (pr.items || [])
+        .map((it) => it?.purchaseBillId?._id || it?.purchaseBillId)
+        .filter((id) => id && mongoose.Types.ObjectId.isValid(id))
+        .map((id) => String(id))
+    ),
+  ];
+
+  if (candidatePbIds.length > 0 && isDbConnected && mongoose.models?.PurchaseBill) {
+    try {
+      const originBills = await mongoose.models.PurchaseBill.find({
+        _id: { $in: candidatePbIds },
+      })
+        .select("originSaleInvoiceId supplierInvoiceNo")
+        .lean();
+      const saleInvIds = (originBills || [])
+        .map((b) => b?.originSaleInvoiceId)
+        .filter((id) => id && mongoose.Types.ObjectId.isValid(id));
+      if (saleInvIds.length > 0) {
+        const linkedSaleInv = await SalesInvoice.findOne({
+          _id: { $in: saleInvIds },
+          companyId: new mongoose.Types.ObjectId(companyId),
+          isDeleted: { $ne: true },
+        })
+          .select("_id invoiceNo")
+          .lean();
+        if (linkedSaleInv) {
+          originalInvoiceNo = linkedSaleInv.invoiceNo;
+          originalInvoiceId = linkedSaleInv._id;
+        }
+      }
+    } catch {
+      // fallback to invoiceNo lookup below
+    }
+  }
 
   const candidateInvoiceNos = new Set();
   (pr.items || []).forEach((it) => {
     if (it.purchaseBillNo) candidateInvoiceNos.add(it.purchaseBillNo.trim());
   });
 
-  if (candidateInvoiceNos.size > 0 && isDbConnected) {
+  if (!originalInvoiceId && candidateInvoiceNos.size > 0 && isDbConnected) {
     try {
       const invRegexes = Array.from(candidateInvoiceNos).map(
         (n) => new RegExp(`^${escapeRegex(n)}$`, "i")
@@ -1981,7 +2018,6 @@ const getAllCustomerReturns = async (companyId, workspaceId, filters = {}, pagin
 
     if (!isB2COnly && !isCashOrAdvOnly) {
       const icFilter = {
-        workspaceId: new mongoose.Types.ObjectId(workspaceId),
         "shippingDetails.destinationCompanyId": new mongoose.Types.ObjectId(companyId),
         companyId: { $ne: new mongoose.Types.ObjectId(companyId) },
         isDeleted: false,
@@ -2125,7 +2161,6 @@ const getReturnById = async (returnId, companyId, workspaceId) => {
     try {
       const isObjectId = mongoose.Types.ObjectId.isValid(returnId);
       const prQuery = {
-        workspaceId: new mongoose.Types.ObjectId(workspaceId),
         "shippingDetails.destinationCompanyId": new mongoose.Types.ObjectId(companyId),
         companyId: { $ne: new mongoose.Types.ObjectId(companyId) },
         isDeleted: false,
@@ -2678,9 +2713,8 @@ const approveSalesReturn = async (returnId, { note = "" } = {}, user, companyId,
         }
         await legacyReturn.save({ session });
       } else {
-        // Check incoming Inter-Company PurchaseReturn
+        // Check incoming Inter-Company PurchaseReturn (supports cross-workspace B2B returns)
         purchaseReturnDoc = await PurchaseReturn.findOne({
-          workspaceId: new mongoose.Types.ObjectId(workspaceId),
           "shippingDetails.destinationCompanyId": new mongoose.Types.ObjectId(companyId),
           companyId: { $ne: new mongoose.Types.ObjectId(companyId) },
           isDeleted: false,

@@ -57,20 +57,348 @@ const stripBatchTags = (batchNo) =>
     .replace(/\s*\[(EXPIRED|BROKEN|SCRAP|IN|INCOMING|FRESH_RETURN)\]/gi, "")
     .trim();
 
+const normalizePhone10 = (val) => {
+  const digits = String(val || "").replace(/\D/g, "");
+  return digits.length >= 10 ? digits.slice(-10) : digits;
+};
+
+const extractCompanyMobile = (company) =>
+  (
+    company?.phones?.mobile ||
+    company?.phones?.whatsapp ||
+    company?.phone?.mobile ||
+    (typeof company?.phone === "string" ? company.phone : "") ||
+    ""
+  ).trim();
+
+const resolveOriginInvoicesAndBills = async ({ returnDoc, items = [], preloadedPbMap = null }) => {
+  const pbMap = new Map(preloadedPbMap ? Array.from(preloadedPbMap.entries()) : []);
+  const candidateItems = returnDoc?.items?.length ? returnDoc.items : items;
+  const missingPbIds = [
+    ...new Set(
+      (candidateItems || [])
+        .map((i) => i?.purchaseBillId?._id || i?.purchaseBillId)
+        .filter((id) => id && mongoose.Types.ObjectId.isValid(id) && !pbMap.has(String(id)))
+        .map((id) => String(id))
+    ),
+  ];
+
+  if (missingPbIds.length > 0 && typeof PurchaseBill?.find === "function") {
+    const bills = await PurchaseBill.find({ _id: { $in: missingPbIds } })
+      .select("companyId supplierId purchaseBillNo supplierInvoiceNo originCompanyId originSaleInvoiceId")
+      .lean();
+    (bills || []).forEach((b) => pbMap.set(String(b._id), b));
+  }
+
+  const saleInvIds = [
+    ...new Set(
+      Array.from(pbMap.values())
+        .map((b) => b?.originSaleInvoiceId?._id || b?.originSaleInvoiceId)
+        .filter((id) => id && mongoose.Types.ObjectId.isValid(id))
+        .map((id) => String(id))
+    ),
+  ];
+
+  let saleInvoices = [];
+  if (saleInvIds.length > 0 && typeof SalesInvoice?.find === "function") {
+    saleInvoices = await SalesInvoice.find({
+      _id: { $in: saleInvIds },
+      isDeleted: { $ne: true },
+    })
+      .populate("branchId", "name branchCode address phone")
+      .select("_id invoiceNo companyId branchId date grandTotal")
+      .lean();
+  }
+
+  return { pbMap, saleInvoices };
+};
+
+const matchWorkspaceCompanyStrictly = ({
+  workspaceCompanies = [],
+  originCompanyIds = [],
+  supplier = null,
+}) => {
+  if (!Array.isArray(workspaceCompanies) || workspaceCompanies.length === 0) {
+    return null;
+  }
+
+  // 1. Deterministic originCompanyId (from linked PurchaseBill / SalesInvoice / shippingDetails)
+  for (const rawId of originCompanyIds) {
+    if (!rawId) continue;
+    const hit = workspaceCompanies.find((c) => String(c._id) === String(rawId));
+    if (hit) return hit;
+  }
+
+  if (!supplier) return null;
+
+  // 2. Deterministic unique GSTIN match
+  const suppGst = String(supplier.gstNumber || "").trim().toUpperCase();
+  if (suppGst) {
+    const gstMatches = workspaceCompanies.filter(
+      (c) => String(c.gstin || c.gstNumber || "").trim().toUpperCase() === suppGst
+    );
+    if (gstMatches.length === 1) return gstMatches[0];
+  }
+
+  // 3. Deterministic unique 10-digit normalized phone match
+  const suppPhone = normalizePhone10(
+    supplier.mobile || supplier.alternateMobile || supplier.phone
+  );
+  if (suppPhone.length >= 7) {
+    const phoneMatches = workspaceCompanies.filter(
+      (c) => normalizePhone10(extractCompanyMobile(c)) === suppPhone
+    );
+    if (phoneMatches.length === 1) return phoneMatches[0];
+  }
+
+  return null;
+};
+
+const loadCandidateCompanies = async ({
+  workspaceObjId,
+  currentCompanyObjId,
+  originCompanyIds = [],
+  supplier = null,
+}) => {
+  const sameWorkspaceCompanies = await Company.find({
+    workspaceId: workspaceObjId,
+    _id: { $ne: currentCompanyObjId },
+    isDeleted: false,
+  })
+    .select("_id name legalName gstin gstNumber code address phones phone")
+    .lean();
+
+  const companyMap = new Map(
+    (sameWorkspaceCompanies || []).map((c) => [String(c._id), c])
+  );
+
+  // Include cross-workspace companies explicitly referenced by originCompanyId / SalesInvoice.companyId
+  const extraIds = [
+    ...new Set(
+      (originCompanyIds || [])
+        .filter(
+          (id) =>
+            id &&
+            mongoose.Types.ObjectId.isValid(id) &&
+            String(id) !== String(currentCompanyObjId) &&
+            !companyMap.has(String(id))
+        )
+        .map((id) => new mongoose.Types.ObjectId(id))
+    ),
+  ];
+
+  if (extraIds.length > 0) {
+    const extraCompanies = await Company.find({
+      _id: { $in: extraIds },
+      isDeleted: false,
+    })
+      .select("_id name legalName gstin gstNumber code address phones phone")
+      .lean();
+    (extraCompanies || []).forEach((c) => companyMap.set(String(c._id), c));
+  }
+
+  // Fallback for old manual cross-workspace bills: unique GSTIN match across non-deleted companies
+  const suppGst = String(supplier?.gstNumber || "").trim().toUpperCase();
+  if (companyMap.size === (sameWorkspaceCompanies || []).length && suppGst) {
+    const hasSameWsGst = (sameWorkspaceCompanies || []).some(
+      (c) => String(c.gstin || c.gstNumber || "").trim().toUpperCase() === suppGst
+    );
+    if (!hasSameWsGst) {
+      const crossGstCompanies = await Company.find({
+        _id: { $ne: currentCompanyObjId },
+        isDeleted: false,
+        $or: [{ gstin: suppGst }, { gstNumber: suppGst }],
+      })
+        .select("_id name legalName gstin gstNumber code address phones phone")
+        .lean();
+      if ((crossGstCompanies || []).length === 1) {
+        companyMap.set(String(crossGstCompanies[0]._id), crossGstCompanies[0]);
+      }
+    }
+  }
+
+  return Array.from(companyMap.values());
+};
+
+const resolveOriginSaleContext = async ({
+  workspaceId,
+  originCompanyId,
+  returnDoc,
+  preloadedPbMap = null,
+}) => {
+  if (!workspaceId || !originCompanyId || !returnDoc) return null;
+
+  const workspaceObjId = new mongoose.Types.ObjectId(workspaceId);
+  const currentCompanyObjId = new mongoose.Types.ObjectId(originCompanyId);
+
+  const { pbMap, saleInvoices } = await resolveOriginInvoicesAndBills({
+    returnDoc,
+    preloadedPbMap,
+  });
+
+  const explicitDestCompId =
+    returnDoc?.shippingDetails?.destinationCompanyId?._id ||
+    returnDoc?.shippingDetails?.destinationCompanyId ||
+    null;
+
+  const candidateOriginCompIds = [
+    explicitDestCompId,
+    ...saleInvoices.map((inv) => inv?.companyId?._id || inv?.companyId),
+    ...Array.from(pbMap.values()).map((pb) => pb?.originCompanyId?._id || pb?.originCompanyId),
+  ].filter(Boolean);
+
+  let supplierDoc =
+    returnDoc.supplierId && typeof returnDoc.supplierId === "object" && returnDoc.supplierId._id
+      ? returnDoc.supplierId
+      : null;
+  if (!supplierDoc && returnDoc.supplierId && mongoose.Types.ObjectId.isValid(returnDoc.supplierId)) {
+    supplierDoc = await Supplier.findOne({
+      _id: returnDoc.supplierId,
+      workspaceId: workspaceObjId,
+      isDeleted: false,
+    })
+      .select("_id gstNumber mobile alternateMobile phone businessName name")
+      .lean();
+  }
+
+  const candidateCompanies = await loadCandidateCompanies({
+    workspaceObjId,
+    currentCompanyObjId,
+    originCompanyIds: candidateOriginCompIds,
+    supplier: supplierDoc,
+  });
+
+  const matchedCompany = matchWorkspaceCompanyStrictly({
+    workspaceCompanies: candidateCompanies,
+    originCompanyIds: candidateOriginCompIds,
+    supplier: supplierDoc,
+  });
+
+  let resolvedSaleInvoices = saleInvoices;
+  if (
+    resolvedSaleInvoices.length === 0 &&
+    matchedCompany?._id &&
+    typeof SalesInvoice?.find === "function"
+  ) {
+    const candidateInvNos = [
+      ...new Set(
+        [
+          ...Array.from(pbMap.values()).flatMap((b) => [
+            b?.supplierInvoiceNo,
+            b?.purchaseBillNo,
+          ]),
+          ...(returnDoc.items || []).map((it) => it?.purchaseBillNo),
+        ]
+          .map((n) => String(n || "").trim())
+          .filter(Boolean)
+      ),
+    ];
+
+    if (candidateInvNos.length > 0) {
+      const invRegexes = candidateInvNos.map(
+        (n) => new RegExp(`^${escapeRegex(n)}$`, "i")
+      );
+      resolvedSaleInvoices =
+        (await SalesInvoice.find({
+          companyId: matchedCompany._id,
+          invoiceNo: { $in: invRegexes },
+          isDeleted: { $ne: true },
+        })
+          .populate("branchId", "name branchCode address phone")
+          .select("_id invoiceNo companyId branchId date grandTotal")
+          .lean()) || [];
+    }
+  }
+
+  const invoiceEntries = [];
+  const branchMap = new Map();
+  for (const inv of resolvedSaleInvoices) {
+    const invBranch = inv?.branchId && typeof inv.branchId === "object" ? inv.branchId : null;
+    const invBranchId = invBranch?._id || inv?.branchId || null;
+    const entry = {
+      invoiceId: String(inv._id),
+      invoiceNo: inv.invoiceNo || "",
+      companyId: inv.companyId ? String(inv.companyId) : null,
+      branchId: invBranchId ? String(invBranchId) : null,
+      branchName: invBranch?.name || null,
+      branchCode: invBranch?.branchCode || null,
+      date: inv.date || null,
+    };
+    invoiceEntries.push(entry);
+
+    if (
+      invBranchId &&
+      (!matchedCompany || String(inv.companyId) === String(matchedCompany._id)) &&
+      !branchMap.has(String(invBranchId))
+    ) {
+      branchMap.set(String(invBranchId), {
+        branchId: String(invBranchId),
+        branchName: invBranch?.name || "Origin Branch",
+        branchCode: invBranch?.branchCode || null,
+      });
+    }
+  }
+
+  // Load all active branches of matchedCompany (including cross-workspace) for label routing UI
+  let destinationBranches = [];
+  if (matchedCompany?._id && typeof Branch?.find === "function") {
+    try {
+      const rawBranches = await Branch.find({
+        companyId: matchedCompany._id,
+        isDeleted: false,
+      })
+        .select("_id name branchCode address phone gstNumber isDefault companyId")
+        .lean();
+      destinationBranches = (rawBranches || []).map((b) => ({
+        ...b,
+        companyId: b.companyId || matchedCompany._id,
+      }));
+    } catch {
+      destinationBranches = [];
+    }
+  }
+
+  const originBranches = Array.from(branchMap.values());
+  const primaryBranch = originBranches[0] || null;
+
+  return {
+    isInterCompanyPartner: Boolean(matchedCompany),
+    destinationCompanyId: matchedCompany ? String(matchedCompany._id) : null,
+    destinationCompanyName: matchedCompany?.name || matchedCompany?.legalName || null,
+    destinationCompany: matchedCompany
+      ? {
+          _id: matchedCompany._id,
+          name: matchedCompany.name,
+          legalName: matchedCompany.legalName,
+          code: matchedCompany.code,
+          gstin: matchedCompany.gstin || matchedCompany.gstNumber || null,
+        }
+      : null,
+    destinationBranches,
+    primaryBranchId: primaryBranch?.branchId || null,
+    primaryBranchName: primaryBranch?.branchName || null,
+    primaryBranchCode: primaryBranch?.branchCode || null,
+    invoices: invoiceEntries,
+    branches: originBranches,
+  };
+};
+
 /**
  * Dynamically resolves whether a chosen Supplier corresponds to an active Company
- * within the same workspace (an inter-company supplier relationship).
+ * within the same workspace or linked cross-workspace via PurchaseBill.
  *
- * Checks:
- * 1. Normalized GSTIN matching (supplier.gstNumber === company.gstin/gstNumber)
- * 2. Exact or normalized business name / legal name matching
- * 3. Returns { company, branch } if matched, or null if external vendor
+ * Checks (strictly deterministic — never matches by duplicate businessName alone):
+ * 1. Origin Company / Origin Sale Invoice from linked PurchaseBills
+ * 2. Normalized GSTIN matching (supplier.gstNumber === company.gstin/gstNumber)
+ * 3. Normalized 10-digit Phone matching (same workspace)
+ * 4. Returns { company, branch } if matched (preferring Sale Invoice origin branch), or null
  */
 export const resolveInterCompanyDestination = async ({
   workspaceId,
   currentCompanyId,
   supplier,
   supplierId = null,
+  items = [],
 }) => {
   if (!workspaceId || !currentCompanyId) return null;
   const currentCompanyObjId = new mongoose.Types.ObjectId(currentCompanyId);
@@ -85,66 +413,40 @@ export const resolveInterCompanyDestination = async ({
     }).lean();
   }
 
-  if (!targetSupplier) return null;
+  const { pbMap, saleInvoices } = await resolveOriginInvoicesAndBills({ items });
+  const originCompanyIds = [
+    ...saleInvoices.map((inv) => inv?.companyId?._id || inv?.companyId),
+    ...Array.from(pbMap.values()).map((pb) => pb?.originCompanyId?._id || pb?.originCompanyId),
+  ].filter(Boolean);
 
-  const workspaceCompanies = await Company.find({
-    workspaceId: workspaceObjId,
-    _id: { $ne: currentCompanyObjId },
-    isDeleted: false,
-  })
-    .select("_id name legalName gstin gstNumber code address phone")
-    .lean();
+  if (!targetSupplier && originCompanyIds.length === 0) return null;
 
-  if (!workspaceCompanies || workspaceCompanies.length === 0) return null;
+  const candidateCompanies = await loadCandidateCompanies({
+    workspaceObjId,
+    currentCompanyObjId,
+    originCompanyIds,
+    supplier: targetSupplier,
+  });
 
-  const suppGst = (targetSupplier.gstNumber || "").trim().toUpperCase();
-  const suppName = (
-    targetSupplier.businessName ||
-    targetSupplier.name ||
-    ""
-  ).trim().toLowerCase();
+  if (!candidateCompanies || candidateCompanies.length === 0) return null;
 
-  const normalizeName = (s) =>
-    String(s || "")
-      .toLowerCase()
-      .replace(/[^a-z0-9]/g, "");
-
-  const suppNorm = normalizeName(suppName);
-
-  let matchedCompany = null;
-  for (const comp of workspaceCompanies) {
-    const compGst = (comp.gstin || comp.gstNumber || "").trim().toUpperCase();
-    if (suppGst && compGst && suppGst === compGst) {
-      matchedCompany = comp;
-      break;
-    }
-
-    const compName = (comp.name || "").trim().toLowerCase();
-    const compLegal = (comp.legalName || "").trim().toLowerCase();
-    if (suppName) {
-      if (compName && suppName === compName) {
-        matchedCompany = comp;
-        break;
-      }
-      if (compLegal && suppName === compLegal) {
-        matchedCompany = comp;
-        break;
-      }
-      const cNorm = normalizeName(compName);
-      const cLegalNorm = normalizeName(compLegal);
-      if (suppNorm && (suppNorm === cNorm || suppNorm === cLegalNorm)) {
-        matchedCompany = comp;
-        break;
-      }
-    }
-  }
+  const matchedCompany = matchWorkspaceCompanyStrictly({
+    workspaceCompanies: candidateCompanies,
+    originCompanyIds,
+    supplier: targetSupplier,
+  });
 
   if (!matchedCompany) return null;
 
   let matchedBranch = null;
   try {
+    const saleOriginBranchId =
+      saleInvoices.find((inv) => String(inv.companyId) === String(matchedCompany._id))?.branchId
+        ?._id ||
+      saleInvoices.find((inv) => String(inv.companyId) === String(matchedCompany._id))?.branchId ||
+      null;
+
     const branches = await Branch.find({
-      workspaceId: workspaceObjId,
       companyId: matchedCompany._id,
       isDeleted: false,
     })
@@ -152,7 +454,11 @@ export const resolveInterCompanyDestination = async ({
       .lean();
 
     matchedBranch =
-      branches.find((b) => b.isDefault) || branches[0] || null;
+      (saleOriginBranchId &&
+        branches.find((b) => String(b._id) === String(saleOriginBranchId))) ||
+      branches.find((b) => b.isDefault) ||
+      branches[0] ||
+      null;
   } catch {
     // non-blocking
   }
@@ -1191,6 +1497,7 @@ const createPurchaseReturn = async (
       currentCompanyId: companyId,
       supplier,
       supplierId,
+      items,
     });
   }
 
@@ -1844,32 +2151,32 @@ const getPurchaseReturnById = async (returnId, companyId, workspaceId) => {
     throw new ApiError(404, "Purchase return record not found");
   }
 
-  // Enrich any items missing subSupplierName for historical/saved returns
+  // Enrich any items missing subSupplierName & resolve origin Sale Bill/Branch context
+  const pbMap = new Map();
   try {
     const items = returnDoc.items || [];
+    const originCompanyId =
+      returnDoc.companyId?._id || returnDoc.companyId || companyId;
     const itemsMissingSub = items.filter(
       (i) => !i.subSupplierName && i.productId
     );
-    if (itemsMissingSub.length > 0) {
-      const originCompanyId =
-        returnDoc.companyId?._id || returnDoc.companyId || companyId;
-      const pbIds = [
-        ...new Set(
-          itemsMissingSub
-            .map((i) => i.purchaseBillId)
-            .filter((id) => id && mongoose.Types.ObjectId.isValid(id))
-            .map((id) => String(id))
-        ),
-      ];
-      const pbMap = new Map();
-      if (pbIds.length > 0) {
-        const bills = await PurchaseBill.find({ _id: { $in: pbIds } })
-          .populate("supplierId", "businessName name gstNumber")
-          .select("companyId supplierId purchaseBillNo supplierInvoiceNo")
-          .lean();
-        bills.forEach((b) => pbMap.set(String(b._id), b));
-      }
+    const allPbIds = [
+      ...new Set(
+        items
+          .map((i) => i.purchaseBillId?._id || i.purchaseBillId)
+          .filter((id) => id && mongoose.Types.ObjectId.isValid(id))
+          .map((id) => String(id))
+      ),
+    ];
+    if (allPbIds.length > 0) {
+      const bills = await PurchaseBill.find({ _id: { $in: allPbIds } })
+        .populate("supplierId", "businessName name gstNumber")
+        .select("companyId supplierId purchaseBillNo supplierInvoiceNo originCompanyId originSaleInvoiceId")
+        .lean();
+      bills.forEach((b) => pbMap.set(String(b._id), b));
+    }
 
+    if (itemsMissingSub.length > 0) {
       let hasEnrichedAny = false;
       await Promise.all(
         itemsMissingSub.map(async (item) => {
@@ -1908,6 +2215,19 @@ const getPurchaseReturnById = async (returnId, companyId, workspaceId) => {
     }
   } catch {
     // Non-blocking enrichment
+  }
+
+  try {
+    const originCompanyId =
+      returnDoc.companyId?._id || returnDoc.companyId || companyId;
+    returnDoc.originSaleContext = await resolveOriginSaleContext({
+      workspaceId,
+      originCompanyId,
+      returnDoc,
+      preloadedPbMap: pbMap,
+    });
+  } catch {
+    returnDoc.originSaleContext = null;
   }
 
   return returnDoc;
@@ -2157,23 +2477,89 @@ const dispatchReturnBox = async (
     creditNoteDateToSet = new Date();
   }
 
+  const originCompId = returnDoc.companyId?._id || returnDoc.companyId;
+  const existingDestCompId =
+    returnDoc.shippingDetails?.destinationCompanyId?._id ||
+    returnDoc.shippingDetails?.destinationCompanyId ||
+    null;
+
+  let resolvedDestCompanyId =
+    destinationCompanyId && mongoose.Types.ObjectId.isValid(destinationCompanyId)
+      ? destinationCompanyId
+      : existingDestCompId &&
+        (!isSupplierDispatch ||
+          (returnDoc.isInterCompany && String(existingDestCompId) !== String(originCompId)))
+      ? existingDestCompId
+      : null;
+  let resolvedDestBranchId =
+    destinationBranchId && mongoose.Types.ObjectId.isValid(destinationBranchId)
+      ? destinationBranchId
+      : isSupplierDispatch
+      ? (resolvedDestCompanyId
+          ? returnDoc.shippingDetails?.destinationBranchId?._id ||
+            returnDoc.shippingDetails?.destinationBranchId ||
+            null
+          : null)
+      : destinationBranchId;
+
+  // If still an inter-company supplier return without explicit destinationCompanyId/BranchId,
+  // deterministically resolve via originSaleContext (originCompanyId, SaleInvoice, GSTIN, Phone)
+  if (!resolvedDestCompanyId || (resolvedDestCompanyId && !resolvedDestBranchId)) {
+    try {
+      const originCtx = await resolveOriginSaleContext({
+        workspaceId,
+        originCompanyId: originCompId,
+        returnDoc,
+      });
+      if (originCtx?.isInterCompanyPartner && originCtx.destinationCompanyId) {
+        resolvedDestCompanyId = resolvedDestCompanyId || originCtx.destinationCompanyId;
+        resolvedDestBranchId =
+          resolvedDestBranchId ||
+          originCtx.primaryBranchId ||
+          null;
+      }
+    } catch {
+      // non-blocking
+    }
+  }
+
+  // Fallback to default branch ONLY if resolvedDestCompanyId belongs to another company and branch still missing
+  if (
+    resolvedDestCompanyId &&
+    String(resolvedDestCompanyId) !== String(originCompId) &&
+    !resolvedDestBranchId
+  ) {
+    try {
+      const destBranches = await Branch.find({
+        companyId: new mongoose.Types.ObjectId(resolvedDestCompanyId),
+        isDeleted: false,
+      })
+        .select("_id isDefault")
+        .lean();
+      const chosen = destBranches.find((b) => b.isDefault) || destBranches[0] || null;
+      if (chosen?._id) resolvedDestBranchId = chosen._id;
+    } catch {
+      // non-blocking
+    }
+  }
+
   const isDestDifferentCompany =
-    destinationCompanyId &&
-    String(destinationCompanyId) !== String(returnDoc.companyId?._id || returnDoc.companyId);
+    resolvedDestCompanyId &&
+    String(resolvedDestCompanyId) !== String(originCompId);
 
   const shippingUpdate = {
     creditNoteNo: creditNoteNoToSet,
     creditNoteDate: creditNoteDateToSet,
     ...(isDestDifferentCompany || returnDoc.isInterCompany ? { isInterCompany: true } : {}),
     "shippingDetails.destinationType": isSupplierDispatch ? "SUPPLIER" : "COMPANY_BRANCH",
-    "shippingDetails.destinationCompanyId": isSupplierDispatch
-      ? null
-      : destinationCompanyId
-      ? new mongoose.Types.ObjectId(destinationCompanyId)
-      : null,
-    "shippingDetails.destinationBranchId": isSupplierDispatch
-      ? null
-      : new mongoose.Types.ObjectId(destinationBranchId),
+    "shippingDetails.destinationCompanyId":
+      resolvedDestCompanyId && mongoose.Types.ObjectId.isValid(resolvedDestCompanyId)
+        ? new mongoose.Types.ObjectId(resolvedDestCompanyId)
+        : null,
+    "shippingDetails.destinationBranchId":
+      resolvedDestBranchId && mongoose.Types.ObjectId.isValid(resolvedDestBranchId)
+        ? new mongoose.Types.ObjectId(resolvedDestBranchId)
+        : null,
     "shippingDetails.destinationSupplierId": isSupplierDispatch
       ? new mongoose.Types.ObjectId(resolvedSupplierId)
       : null,

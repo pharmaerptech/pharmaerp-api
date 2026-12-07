@@ -40,12 +40,14 @@ const findPurchaseReturnById = async (
       };
 
   const query = {
-    workspaceId: new mongoose.Types.ObjectId(workspaceId),
     isDeleted: false,
     $and: [
       {
         $or: [
-          { companyId: new mongoose.Types.ObjectId(companyId) },
+          {
+            workspaceId: new mongoose.Types.ObjectId(workspaceId),
+            companyId: new mongoose.Types.ObjectId(companyId),
+          },
           { "shippingDetails.destinationCompanyId": new mongoose.Types.ObjectId(companyId) },
         ],
       },
