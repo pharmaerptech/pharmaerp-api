@@ -339,17 +339,33 @@ const resolveOriginSaleContext = async ({
     }
   }
 
-  // Load all active branches of matchedCompany (including cross-workspace) for label routing UI
+  const originBranches = Array.from(branchMap.values());
+  const originBranchIdSet = new Set(originBranches.map((b) => String(b.branchId)));
+  const primaryBranch = originBranches[0] || null;
+
+  // Load ONLY the Sale Bill origin branch(es) when known; fallback to all company branches only if no Sale Bill branch exists
   let destinationBranches = [];
   if (matchedCompany?._id && typeof Branch?.find === "function") {
     try {
+      const originBranchObjIds = originBranches
+        .map((b) => b.branchId)
+        .filter((id) => id && mongoose.Types.ObjectId.isValid(id))
+        .map((id) => new mongoose.Types.ObjectId(id));
+
       const rawBranches = await Branch.find({
         companyId: matchedCompany._id,
+        ...(originBranchObjIds.length > 0 ? { _id: { $in: originBranchObjIds } } : {}),
         isDeleted: false,
       })
         .select("_id name branchCode address phone gstNumber isDefault companyId")
         .lean();
-      destinationBranches = (rawBranches || []).map((b) => ({
+
+      const filteredBranches =
+        originBranchIdSet.size > 0
+          ? (rawBranches || []).filter((b) => originBranchIdSet.has(String(b._id)))
+          : rawBranches || [];
+
+      destinationBranches = filteredBranches.map((b) => ({
         ...b,
         companyId: b.companyId || matchedCompany._id,
       }));
@@ -357,9 +373,6 @@ const resolveOriginSaleContext = async ({
       destinationBranches = [];
     }
   }
-
-  const originBranches = Array.from(branchMap.values());
-  const primaryBranch = originBranches[0] || null;
 
   return {
     isInterCompanyPartner: Boolean(matchedCompany),
@@ -2502,24 +2515,39 @@ const dispatchReturnBox = async (
           : null)
       : destinationBranchId;
 
-  // If still an inter-company supplier return without explicit destinationCompanyId/BranchId,
-  // deterministically resolve via originSaleContext (originCompanyId, SaleInvoice, GSTIN, Phone)
-  if (!resolvedDestCompanyId || (resolvedDestCompanyId && !resolvedDestBranchId)) {
+  // Always resolve originSaleContext for inter-company returns so branch selection stays restricted
+  // to the Sale Bill's origin branch(es) and preserves counterparty routing even in SUPPLIER mode
+  if (!resolvedDestCompanyId || String(resolvedDestCompanyId) !== String(originCompId)) {
+    let originCtx = null;
     try {
-      const originCtx = await resolveOriginSaleContext({
+      originCtx = await resolveOriginSaleContext({
         workspaceId,
         originCompanyId: originCompId,
         returnDoc,
       });
-      if (originCtx?.isInterCompanyPartner && originCtx.destinationCompanyId) {
-        resolvedDestCompanyId = resolvedDestCompanyId || originCtx.destinationCompanyId;
-        resolvedDestBranchId =
-          resolvedDestBranchId ||
-          originCtx.primaryBranchId ||
-          null;
-      }
     } catch {
       // non-blocking
+    }
+    if (originCtx?.isInterCompanyPartner && originCtx.destinationCompanyId) {
+      if (!resolvedDestCompanyId) {
+        resolvedDestCompanyId = originCtx.destinationCompanyId;
+      }
+      const allowedSaleBranchIds = (originCtx.branches || []).map((b) => String(b.branchId));
+      if (
+        allowedSaleBranchIds.length > 0 &&
+        String(resolvedDestCompanyId) === String(originCtx.destinationCompanyId)
+      ) {
+        if (!resolvedDestBranchId) {
+          resolvedDestBranchId = originCtx.primaryBranchId || null;
+        } else if (!allowedSaleBranchIds.includes(String(resolvedDestBranchId))) {
+          throw new ApiError(
+            400,
+            "Destination branch must match the Sale Bill origin branch"
+          );
+        }
+      } else if (!resolvedDestBranchId) {
+        resolvedDestBranchId = originCtx.primaryBranchId || null;
+      }
     }
   }
 
