@@ -120,7 +120,7 @@ const getGeneralLedger = async (workspaceId, companyId, query = {}) => {
     filter.voucherDate = dateRange;
   }
 
-  const sort = { voucherDate: 1, createdAt: 1 };
+  const sort = { updatedAt: -1, createdAt: -1, _id: -1 };
 
   if (all === true || all === "true") {
     const entries = await Ledger.find(filter)
@@ -198,7 +198,7 @@ const getCustomerLedger = async (workspaceId, companyId, query = {}) => {
     filter.voucherDate = dateRange;
   }
 
-  const sort = { voucherDate: 1, createdAt: 1 };
+  const sort = { updatedAt: -1, createdAt: -1, _id: -1 };
 
   if (all === true || all === "true") {
     const entries = await Ledger.find(filter)
@@ -396,7 +396,7 @@ const getSupplierLedger = async (workspaceId, companyId, query = {}) => {
     closingBalanceType,
   };
 
-  const sort = { voucherDate: 1, createdAt: 1 };
+  const sort = { updatedAt: -1, createdAt: -1, _id: -1 };
 
   if (all === true || all === "true") {
     const entries = await Ledger.find(filter)
@@ -489,7 +489,7 @@ const getCashBook = async (workspaceId, companyId, query = {}) => {
     filter.voucherDate = dateRange;
   }
 
-  const sort = { voucherDate: 1, createdAt: 1 };
+  const sort = { updatedAt: -1, createdAt: -1, _id: -1 };
 
   if (all === true || all === "true") {
     const entries = await Ledger.find(filter)
@@ -568,7 +568,7 @@ const getBankBook = async (workspaceId, companyId, query = {}) => {
     filter.voucherDate = dateRange;
   }
 
-  const sort = { voucherDate: 1, createdAt: 1 };
+  const sort = { updatedAt: -1, createdAt: -1, _id: -1 };
 
   if (all === true || all === "true") {
     const entries = await Ledger.find(filter)
@@ -911,7 +911,7 @@ const getGstReport = async (workspaceId, companyId, filters = {}) => {
   const gstEntries = await Ledger.find(ledgerFilter)
     .populate("accountId", "accountName accountCode accountNature")
     .populate("voucherId", "voucherType referenceNumber narration status voucherDate voucherNumber")
-    .sort({ voucherDate: 1, createdAt: 1 })
+    .sort({ updatedAt: -1, createdAt: -1, _id: -1 })
     .lean();
 
   const outputGst = []; // creditTotal > debitTotal → liability (collected from customer)

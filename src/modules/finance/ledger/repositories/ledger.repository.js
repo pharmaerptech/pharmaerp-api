@@ -9,6 +9,77 @@ const createLedgerEntry = async (payload, options = {}) => {
   return entry;
 };
 
+export const DEFAULT_LEDGER_SORT = { updatedAt: -1, createdAt: -1, _id: -1 };
+
+const normalizeLedgerSort = (rawSort) => {
+  if (!rawSort) return { ...DEFAULT_LEDGER_SORT };
+
+  let sortObj = {};
+  if (typeof rawSort === "string") {
+    const tokens = rawSort.trim().split(/[\s,]+/).filter(Boolean);
+    for (const token of tokens) {
+      if (token.startsWith("-")) {
+        const key = token.slice(1);
+        if (key) sortObj[key] = -1;
+      } else if (token.startsWith("+")) {
+        const key = token.slice(1);
+        if (key) sortObj[key] = 1;
+      } else {
+        sortObj[token] = 1;
+      }
+    }
+  } else if (typeof rawSort === "object" && !Array.isArray(rawSort)) {
+    for (const [k, v] of Object.entries(rawSort)) {
+      if (k) sortObj[k] = Number(v) === 1 ? 1 : -1;
+    }
+  }
+
+  const keys = Object.keys(sortObj);
+  if (keys.length === 0) return { ...DEFAULT_LEDGER_SORT };
+
+  const primaryDir = sortObj[keys[0]] === 1 ? 1 : -1;
+  if (sortObj._id === undefined) {
+    sortObj._id = primaryDir;
+  }
+  return sortObj;
+};
+
+const buildStrictlyOlderCondition = (pivotEntry, sortObj) => {
+  if (!pivotEntry) return null;
+  const sortEntries = Object.entries(sortObj).filter(
+    ([key]) => pivotEntry[key] !== undefined && pivotEntry[key] !== null
+  );
+  if (sortEntries.length === 0) return null;
+
+  const orClauses = [];
+  for (let i = 0; i < sortEntries.length; i++) {
+    const [key] = sortEntries[i];
+    const clause = {};
+    for (let j = 0; j < i; j++) {
+      const [prevKey] = sortEntries[j];
+      clause[prevKey] = pivotEntry[prevKey];
+    }
+    clause[key] = { $lt: pivotEntry[key] };
+    orClauses.push(clause);
+  }
+
+  return orClauses.length === 1 ? orClauses[0] : { $or: orClauses };
+};
+
+const computeOpeningBaseline = (account, hasOB) => {
+  const isAssetOrExpense = ["ASSET", "EXPENSE"].includes(account.accountNature);
+  const opBal = hasOB ? 0 : account.openingBalance || 0;
+  if (isAssetOrExpense) {
+    return account.openingBalanceType === "dr" ? opBal : -opBal;
+  }
+  return account.openingBalanceType === "cr" ? opBal : -opBal;
+};
+
+const entryBalanceDelta = (entry, isAssetOrExpense) =>
+  isAssetOrExpense
+    ? (entry.debit || 0) - (entry.credit || 0)
+    : (entry.credit || 0) - (entry.debit || 0);
+
 const findLastLedgerEntry = async (
   workspaceId,
   companyId,
@@ -23,13 +94,12 @@ const findLastLedgerEntry = async (
     return null;
   }
 
-  const t = Date.now();
   const res = await Ledger.findOne({
     workspaceId,
     companyId,
     accountId,
   })
-    .sort({ voucherDate: -1, createdAt: -1 })
+    .sort({ createdAt: -1, _id: -1 })
     .session(options.session || null);
   
   return res;
@@ -148,8 +218,10 @@ const getLedgerEntries = async (
     }
   }
 
-  // Chronological sorting is default for ledgers
-  const sort = options.sort || { voucherDate: 1, createdAt: 1 };
+  // Latest updated/created first (descending) is default for all ledger tables
+  const sort = normalizeLedgerSort(options.sort);
+  const sortEntries = Object.entries(sort);
+  const isDescending = sortEntries[0]?.[1] === -1;
 
   if (options.all === true) {
     const entries = await Ledger.find(query)
@@ -164,26 +236,16 @@ const getLedgerEntries = async (
     const totalDebit = aggregate[0]?.totalDebit || 0;
     const totalCredit = aggregate[0]?.totalCredit || 0;
     
-    if (entries.length > 0 && query.accountId) {
-      let currentBalance = 0;
+    if (entries.length > 0 && query.accountId && !filters.search) {
       const account = await Account.findById(query.accountId).session(options.session || null);
       if (account) {
         const isAssetOrExpense = ["ASSET", "EXPENSE"].includes(account.accountNature);
         const hasOB = entries.some(e => e.voucherNumber && e.voucherNumber.startsWith("OB-"));
-        const opBal = hasOB ? 0 : (account.openingBalance || 0);
+        let currentBalance = computeOpeningBaseline(account, hasOB);
         
-        if (isAssetOrExpense) {
-          currentBalance = account.openingBalanceType === "dr" ? opBal : -opBal;
-        } else {
-          currentBalance = account.openingBalanceType === "cr" ? opBal : -opBal;
-        }
-        
-        for (const entry of entries) {
-          if (isAssetOrExpense) {
-            currentBalance += (entry.debit || 0) - (entry.credit || 0);
-          } else {
-            currentBalance += (entry.credit || 0) - (entry.debit || 0);
-          }
+        const orderedForBalance = isDescending ? [...entries].reverse() : entries;
+        for (const entry of orderedForBalance) {
+          currentBalance += entryBalanceDelta(entry, isAssetOrExpense);
           entry.runningBalance = currentBalance;
         }
       }
@@ -214,52 +276,52 @@ const getLedgerEntries = async (
   const totalDebit = aggregate[0]?.totalDebit || 0;
   const totalCredit = aggregate[0]?.totalCredit || 0;
 
-  if (entries.length > 0 && query.accountId) {
-    const firstEntry = entries[0];
-    const beforeQuery = { ...query };
-    beforeQuery.$or = [
-      { voucherDate: { $lt: firstEntry.voucherDate } },
-      { voucherDate: firstEntry.voucherDate, createdAt: { $lt: firstEntry.createdAt } }
-    ];
-    
-    const beforeAgg = await Ledger.aggregate([
-      { $match: beforeQuery },
-      { $group: { _id: null, totalDebit: { $sum: "$debit" }, totalCredit: { $sum: "$credit" } } }
-    ]).session(options.session || null);
-    
-    let currentBalance = 0;
-    const account = await Account.findById(query.accountId).session(options.session || null);
-    
+  if (entries.length > 0 && query.accountId && !filters.search) {
+    // Use account-wide scope (ignoring search/date filters) to compute true cumulative running balance
+    const accountScopeQuery = {
+      workspaceId: query.workspaceId,
+      ...(query.companyId ? { companyId: query.companyId } : {}),
+      accountId: query.accountId,
+    };
+
+    const pivotEntry = isDescending ? entries[entries.length - 1] : entries[0];
+    const olderCondition = buildStrictlyOlderCondition(pivotEntry, sort);
+    const beforeQuery = olderCondition
+      ? { ...accountScopeQuery, ...olderCondition }
+      : accountScopeQuery;
+
+    const [beforeAgg, account, obEntry] = await Promise.all([
+      olderCondition
+        ? Ledger.aggregate([
+            { $match: beforeQuery },
+            { $group: { _id: null, totalDebit: { $sum: "$debit" }, totalCredit: { $sum: "$credit" } } }
+          ]).session(options.session || null)
+        : Promise.resolve([]),
+      Account.findById(query.accountId).session(options.session || null),
+      Ledger.findOne({ ...accountScopeQuery, voucherNumber: { $regex: /^OB-/ } }).session(options.session || null),
+    ]);
+
     if (account) {
       const isAssetOrExpense = ["ASSET", "EXPENSE"].includes(account.accountNature);
-      
-      const hasOB = entries.some(e => e.voucherNumber && e.voucherNumber.startsWith("OB-"));
-      // if OB is on this page, or was in before entries... wait, this is tricky.
-      // Better to check if OB exists in DB before this point.
-      const obEntry = await Ledger.findOne({ ...query, voucherNumber: { $regex: /^OB-/ } }).session(options.session || null);
-      const opBal = obEntry ? 0 : (account.openingBalance || 0);
-      
-      if (isAssetOrExpense) {
-        currentBalance = account.openingBalanceType === "dr" ? opBal : -opBal;
-      } else {
-        currentBalance = account.openingBalanceType === "cr" ? opBal : -opBal;
-      }
-      
+      let currentBalance = computeOpeningBaseline(account, Boolean(obEntry));
+
       if (beforeAgg.length > 0) {
-        if (isAssetOrExpense) {
-          currentBalance += (beforeAgg[0].totalDebit || 0) - (beforeAgg[0].totalCredit || 0);
-        } else {
-          currentBalance += (beforeAgg[0].totalCredit || 0) - (beforeAgg[0].totalDebit || 0);
-        }
+        currentBalance += entryBalanceDelta(
+          { debit: beforeAgg[0].totalDebit || 0, credit: beforeAgg[0].totalCredit || 0 },
+          isAssetOrExpense
+        );
       }
-      
-      for (const entry of entries) {
-        if (isAssetOrExpense) {
-          currentBalance += (entry.debit || 0) - (entry.credit || 0);
-        } else {
-          currentBalance += (entry.credit || 0) - (entry.debit || 0);
+
+      if (isDescending) {
+        for (let i = entries.length - 1; i >= 0; i--) {
+          currentBalance += entryBalanceDelta(entries[i], isAssetOrExpense);
+          entries[i].runningBalance = currentBalance;
         }
-        entry.runningBalance = currentBalance;
+      } else {
+        for (const entry of entries) {
+          currentBalance += entryBalanceDelta(entry, isAssetOrExpense);
+          entry.runningBalance = currentBalance;
+        }
       }
     }
   }

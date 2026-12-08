@@ -62,7 +62,7 @@ const postJournalVoucher = async (voucherId, companyId, workspaceId, userId, opt
           companyId: new mongoose.Types.ObjectId(companyId), 
           workspaceId: new mongoose.Types.ObjectId(workspaceId) 
         } },
-        { $sort: { voucherDate: -1, createdAt: -1 } },
+        { $sort: { createdAt: -1, _id: -1 } },
         {
           $group: {
             _id: "$accountId",

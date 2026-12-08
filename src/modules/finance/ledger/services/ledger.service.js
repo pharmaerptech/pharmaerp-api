@@ -113,13 +113,13 @@ const recalculateLedger = async (
     throw new ApiError(404, "Account not found for ledger recalculation");
   }
 
-  // Retrieve all ledger entries in strict ascending order
+  // Retrieve all ledger entries in strict ascending creation order
   const entriesResult = await ledgerRepository.getLedgerEntries(
     workspaceId,
     companyId,
     accountId,
     {},
-    { all: true, session }
+    { all: true, sort: { createdAt: 1, _id: 1 }, session }
   );
 
   const entries = entriesResult.entries;
@@ -136,7 +136,7 @@ const recalculateLedger = async (
     currentBalance = account.openingBalanceType === "cr" ? opBal : -opBal;
   }
 
-  // Re-sequence all subsequent running balances
+  // Re-sequence all subsequent running balances without disturbing updatedAt timestamps
   for (const entry of entries) {
     if (isAssetOrExpense) {
       currentBalance = currentBalance + (entry.debit || 0) - (entry.credit || 0);
@@ -144,7 +144,11 @@ const recalculateLedger = async (
       currentBalance = currentBalance + (entry.credit || 0) - (entry.debit || 0);
     }
     entry.runningBalance = currentBalance;
-    await entry.save({ session });
+    await Ledger.updateOne(
+      { _id: entry._id },
+      { $set: { runningBalance: currentBalance } },
+      { session, timestamps: false }
+    );
   }
 
   return { success: true, count: entries.length };
@@ -158,7 +162,12 @@ const getLedger = async (workspaceId, companyId, query = {}) => {
     companyId,
     accountId,
     filters,
-    { page, limit, sort, all: all === "true" || all === true }
+    {
+      page,
+      limit,
+      sort: sort || { updatedAt: -1, createdAt: -1, _id: -1 },
+      all: all === "true" || all === true,
+    }
   );
 
   return {

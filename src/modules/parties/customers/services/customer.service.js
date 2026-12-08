@@ -1175,7 +1175,7 @@ const getCustomerLedger = async (customerId, companyId, workspaceId, query = {})
     companyId,
     { 
       accountId: customer.ledgerAccountId, 
-      sort: query.sort || { voucherDate: -1, createdAt: -1 },
+      sort: query.sort || { updatedAt: -1, createdAt: -1, _id: -1 },
       ...query 
     }
   );
