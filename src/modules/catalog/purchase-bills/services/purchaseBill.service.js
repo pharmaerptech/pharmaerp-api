@@ -890,6 +890,8 @@ const resolveInterCompanyCounterpartyForPayment = async ({
     paidBills.find((entry) => entry?.bill?.originCompanyId)?.bill?.originCompanyId ||
     originInvoices.find((inv) => inv?.companyId)?.companyId ||
     null;
+  let sellerWorkspaceId =
+    originInvoices.find((inv) => inv?.workspaceId)?.workspaceId || null;
 
   // Check linked PurchaseReturns from redeemed CreditNotes for deterministic destinationCompanyId
   if (!sellerCompanyId && Array.isArray(redeemedCreditNotes) && redeemedCreditNotes.length > 0) {
@@ -922,7 +924,7 @@ const resolveInterCompanyCounterpartyForPayment = async ({
         _id: { $ne: buyerCompanyId },
         isDeleted: { $ne: true },
       })
-        .select("_id gstin gstNumber phones phone")
+        .select("_id workspaceId gstin gstNumber phones phone")
         .lean();
 
       const gstMatches = suppGst
@@ -935,12 +937,27 @@ const resolveInterCompanyCounterpartyForPayment = async ({
         : [];
       if (gstMatches.length === 1) {
         sellerCompanyId = gstMatches[0]._id;
+        sellerWorkspaceId = sellerWorkspaceId || gstMatches[0].workspaceId || null;
+      } else if (!sellerCompanyId && suppGst) {
+        // Cross-workspace unique GSTIN fallback
+        const crossGstCompanies = await Company.find({
+          _id: { $ne: buyerCompanyId },
+          isDeleted: { $ne: true },
+          $or: [{ gstin: suppGst }, { gstNumber: suppGst }],
+        })
+          .select("_id workspaceId gstin gstNumber")
+          .lean();
+        if (Array.isArray(crossGstCompanies) && crossGstCompanies.length === 1) {
+          sellerCompanyId = crossGstCompanies[0]._id;
+          sellerWorkspaceId = sellerWorkspaceId || crossGstCompanies[0].workspaceId || null;
+        }
       } else if (!sellerCompanyId && suppPhone.length >= 7) {
         const phoneMatches = candidateCompanies.filter(
           (c) => normalizePhone10(extractCompanyMobile(c)) === suppPhone
         );
         if (phoneMatches.length === 1) {
           sellerCompanyId = phoneMatches[0]._id;
+          sellerWorkspaceId = sellerWorkspaceId || phoneMatches[0].workspaceId || null;
         }
       }
     }
@@ -949,6 +966,22 @@ const resolveInterCompanyCounterpartyForPayment = async ({
   if (!sellerCompanyId || String(sellerCompanyId) === String(buyerCompanyId)) {
     return null;
   }
+
+  // Resolve Seller Company's own workspaceId (critical for cross-workspace inter-company transactions)
+  if (!sellerWorkspaceId && typeof Company.findById === "function") {
+    const sellerCompQuery = Company.findById(sellerCompanyId);
+    const sellerComp =
+      sellerCompQuery && typeof sellerCompQuery.select === "function"
+        ? await sellerCompQuery.select("_id workspaceId").lean()
+        : await sellerCompQuery;
+    if (
+      sellerComp?.workspaceId &&
+      (!sellerComp._id || String(sellerComp._id) === String(sellerCompanyId))
+    ) {
+      sellerWorkspaceId = sellerComp.workspaceId;
+    }
+  }
+  const targetWorkspaceId = sellerWorkspaceId || workspaceId;
 
   // Resolve Customer in Seller Company strictly via linked SalesInvoice.customerId, GSTIN, or Phone (NEVER by name)
   let customer = null;
@@ -972,7 +1005,7 @@ const resolveInterCompanyCounterpartyForPayment = async ({
 
     if (buyerGst || buyerPhone.length >= 7) {
       const sellerCustomers = await Customer.find({
-        workspaceId,
+        workspaceId: targetWorkspaceId,
         companyId: sellerCompanyId,
         isDeleted: false,
       });
@@ -988,7 +1021,12 @@ const resolveInterCompanyCounterpartyForPayment = async ({
         const phoneCustomerMatches = sellerCustomers.filter((c) => {
           const m1 = normalizePhone10(c.mobile);
           const m2 = normalizePhone10(c.alternateMobile);
-          return (m1 && m1 === buyerPhone) || (m2 && m2 === buyerPhone);
+          const m3 = normalizePhone10(c.phone);
+          return (
+            (m1 && m1 === buyerPhone) ||
+            (m2 && m2 === buyerPhone) ||
+            (m3 && m3 === buyerPhone)
+          );
         });
         if (phoneCustomerMatches.length === 1) {
           customer = phoneCustomerMatches[0];
@@ -1003,6 +1041,7 @@ const resolveInterCompanyCounterpartyForPayment = async ({
 
   return {
     sellerCompanyId,
+    sellerWorkspaceId: targetWorkspaceId,
     customer,
     originInvoices,
   };
@@ -1044,7 +1083,8 @@ const syncInterCompanyCustomerLedgerOnPayment = async ({
 
     if (!counterparty) return null;
 
-    const { sellerCompanyId, customer, originInvoices } = counterparty;
+    const { sellerCompanyId, sellerWorkspaceId, customer, originInvoices } = counterparty;
+    const targetWorkspaceId = sellerWorkspaceId || workspaceId;
 
     let customerAccountId = null;
     try {
@@ -1053,7 +1093,7 @@ const syncInterCompanyCustomerLedgerOnPayment = async ({
       );
       const customerAccount = await ensureCustomerLedgerAccount(
         customer,
-        workspaceId,
+        targetWorkspaceId,
         sellerCompanyId,
         userId
       );
@@ -1070,17 +1110,17 @@ const syncInterCompanyCustomerLedgerOnPayment = async ({
       if (offsetReturnAccount) return offsetReturnAccount;
       offsetReturnAccount =
         (await Account.findOne({
-          workspaceId,
+          workspaceId: targetWorkspaceId,
           companyId: sellerCompanyId,
           accountCode: "SALES-RETURNS",
         })) ||
         (await Account.findOne({
-          workspaceId,
+          workspaceId: targetWorkspaceId,
           companyId: sellerCompanyId,
           accountCode: "COGS",
         })) ||
         (await Account.findOne({
-          workspaceId,
+          workspaceId: targetWorkspaceId,
           companyId: sellerCompanyId,
           accountCategory: "EXPENSE",
         }));
@@ -1103,7 +1143,7 @@ const syncInterCompanyCustomerLedgerOnPayment = async ({
           const cnOffsetAcc = await resolveCreditNoteOffsetAccount();
           if (!cnOffsetAcc) continue;
 
-          const jv = await journalVoucherService.createJournalVoucher(workspaceId, sellerCompanyId, userId, {
+          const jv = await journalVoucherService.createJournalVoucher(targetWorkspaceId, sellerCompanyId, userId, {
             lines: [
               {
                 accountId: cnOffsetAcc._id.toString(),
@@ -1127,13 +1167,13 @@ const syncInterCompanyCustomerLedgerOnPayment = async ({
           if (jv?._id) lastVoucherId = jv._id;
         } else {
           const sellerReceiptAcc = await resolveCompanyPaymentAccount(
-            workspaceId,
+            targetWorkspaceId,
             sellerCompanyId,
             leg.mode
           );
           if (!sellerReceiptAcc) continue;
 
-          const jv = await journalVoucherService.createJournalVoucher(workspaceId, sellerCompanyId, userId, {
+          const jv = await journalVoucherService.createJournalVoucher(targetWorkspaceId, sellerCompanyId, userId, {
             lines: [
               {
                 accountId: sellerReceiptAcc._id.toString(),
@@ -1177,7 +1217,7 @@ const syncInterCompanyCustomerLedgerOnPayment = async ({
 
     if (remainingToSettle > 0 && typeof CustomerCreditTransaction?.find === "function") {
       const creditQuery = CustomerCreditTransaction.find({
-        workspaceId,
+        workspaceId: targetWorkspaceId,
         companyId: sellerCompanyId,
         customerId: customer._id,
         status: { $in: ["PENDING", "PARTIAL"] },

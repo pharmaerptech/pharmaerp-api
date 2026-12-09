@@ -2220,9 +2220,41 @@ const getReturnById = async (returnId, companyId, workspaceId) => {
   return returnDoc;
 };
 
+const buildIncomingPurchaseReturnQuery = ({ workspaceId, companyId, returnId }) => {
+  const isObjectId = mongoose.Types.ObjectId.isValid(returnId);
+  const idConditions = isObjectId
+    ? [
+        { _id: new mongoose.Types.ObjectId(returnId) },
+        { returnNo: returnId },
+        { debitNoteNo: returnId },
+        { creditNoteNo: returnId },
+      ]
+    : [
+        { returnNo: returnId },
+        { debitNoteNo: returnId },
+        { creditNoteNo: returnId },
+      ];
+
+  const companyObjId = new mongoose.Types.ObjectId(companyId);
+  const tenantScopes = [
+    { "shippingDetails.destinationCompanyId": companyObjId },
+  ];
+  if (workspaceId && mongoose.Types.ObjectId.isValid(workspaceId)) {
+    tenantScopes.unshift({
+      workspaceId: new mongoose.Types.ObjectId(workspaceId),
+      companyId: companyObjId,
+    });
+  }
+
+  return {
+    isDeleted: false,
+    $and: [{ $or: tenantScopes }, { $or: idConditions }],
+  };
+};
+
 /**
  * Ingest fresh / general return items directly into active shelf inventory (Stock Matrix)
- * Works for both Inter-Company purchase returns and direct sales returns.
+ * Works for both Inter-Company purchase returns (including cross-workspace) and direct sales returns.
  */
 const ingestFreshStockToStore = async (
   returnId,
@@ -2232,26 +2264,7 @@ const ingestFreshStockToStore = async (
   userId
 ) => {
   const isObjectId = mongoose.Types.ObjectId.isValid(returnId);
-  const prQuery = {
-    workspaceId: new mongoose.Types.ObjectId(workspaceId),
-    isDeleted: false,
-    ...(isObjectId
-      ? {
-          $or: [
-            { _id: new mongoose.Types.ObjectId(returnId) },
-            { returnNo: returnId },
-            { debitNoteNo: returnId },
-            { creditNoteNo: returnId },
-          ],
-        }
-      : {
-          $or: [
-            { returnNo: returnId },
-            { debitNoteNo: returnId },
-            { creditNoteNo: returnId },
-          ],
-        }),
-  };
+  const prQuery = buildIncomingPurchaseReturnQuery({ workspaceId, companyId, returnId });
 
   const prDoc = await PurchaseReturn.findOne(prQuery);
 
@@ -2439,26 +2452,7 @@ const quarantineScrapToStore = async (
   userId
 ) => {
   const isObjectId = mongoose.Types.ObjectId.isValid(returnId);
-  const prQuery = {
-    workspaceId: new mongoose.Types.ObjectId(workspaceId),
-    isDeleted: false,
-    ...(isObjectId
-      ? {
-          $or: [
-            { _id: new mongoose.Types.ObjectId(returnId) },
-            { returnNo: returnId },
-            { debitNoteNo: returnId },
-            { creditNoteNo: returnId },
-          ],
-        }
-      : {
-          $or: [
-            { returnNo: returnId },
-            { debitNoteNo: returnId },
-            { creditNoteNo: returnId },
-          ],
-        }),
-  };
+  const prQuery = buildIncomingPurchaseReturnQuery({ workspaceId, companyId, returnId });
 
   const prDoc = await PurchaseReturn.findOne(prQuery);
 
@@ -2798,11 +2792,44 @@ const approveSalesReturn = async (returnId, { note = "" } = {}, user, companyId,
     }
 
     if (cnOrConditions.length > 0) {
-      const linkedCreditNotes = await CreditNote.find({
-        workspaceId: new mongoose.Types.ObjectId(workspaceId),
+      const targetCnWorkspaceIds = [
+        ...new Set(
+          [workspaceId, purchaseReturnDoc?.workspaceId]
+            .filter((id) => id && mongoose.Types.ObjectId.isValid(id))
+            .map((id) => String(id))
+        ),
+      ].map((id) => new mongoose.Types.ObjectId(id));
+
+      let linkedCreditNotes = await CreditNote.find({
+        ...(targetCnWorkspaceIds.length > 0
+          ? { workspaceId: { $in: targetCnWorkspaceIds } }
+          : {}),
         isDeleted: false,
         $or: cnOrConditions,
       }).session(session);
+
+      // Self-heal: if an approved inter-company PurchaseReturn has a creditNoteNo without a materialized CreditNote row yet, sync it now
+      if (
+        linkedCreditNotes.length === 0 &&
+        purchaseReturnDoc &&
+        purchaseReturnDoc.creditNoteNo
+      ) {
+        try {
+          const { syncCreditNoteDocument } = await import(
+            "../../../catalog/purchase-returns/services/purchaseReturn.service.js"
+          );
+          await syncCreditNoteDocument(purchaseReturnDoc, purchaseReturnDoc.creditNoteNo);
+          linkedCreditNotes = await CreditNote.find({
+            ...(targetCnWorkspaceIds.length > 0
+              ? { workspaceId: { $in: targetCnWorkspaceIds } }
+              : {}),
+            isDeleted: false,
+            $or: cnOrConditions,
+          }).session(session);
+        } catch {
+          // non-blocking
+        }
+      }
 
       for (const cn of linkedCreditNotes) {
         cn.isApproved = true;

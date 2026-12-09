@@ -2918,7 +2918,7 @@ export const syncPurchaseReturnLedger = async (
  */
 export const syncInterCompanyDestinationLedger = async (returnDoc, userId = null) => {
   if (!returnDoc) return null;
-  const workspaceId = returnDoc.workspaceId?._id || returnDoc.workspaceId;
+  const fallbackWorkspaceId = returnDoc.workspaceId?._id || returnDoc.workspaceId;
   const destCompanyId =
     returnDoc.shippingDetails?.destinationCompanyId?._id ||
     returnDoc.shippingDetails?.destinationCompanyId;
@@ -2926,6 +2926,16 @@ export const syncInterCompanyDestinationLedger = async (returnDoc, userId = null
 
   if (!destCompanyId || !originCompanyId || String(destCompanyId) === String(originCompanyId)) {
     return null;
+  }
+
+  let workspaceId = fallbackWorkspaceId;
+  try {
+    const destCompany = await Company.findById(destCompanyId).select("workspaceId").lean();
+    if (destCompany?.workspaceId) {
+      workspaceId = destCompany.workspaceId;
+    }
+  } catch {
+    // non-blocking
   }
 
   const grandTotal = returnDoc.grandTotal || 0;
@@ -3223,17 +3233,22 @@ export const materializeConsignmentBatches = async (returnDoc, session = null) =
     }
   }
 
-  const workspaceId = returnDoc.workspaceId;
+  let workspaceId = returnDoc.workspaceId;
   const branchId = returnDoc.branchId;
 
   let destCompanyId = returnDoc.shippingDetails?.destinationCompanyId || null;
-  if (!destCompanyId && destBranchId) {
+  if (destBranchId) {
     try {
       const destBranchDoc = await Branch.findById(destBranchId)
-        .select("companyId")
+        .select("companyId workspaceId")
         .session(session || null)
         .lean();
-      destCompanyId = destBranchDoc?.companyId || null;
+      if (!destCompanyId && destBranchDoc?.companyId) {
+        destCompanyId = destBranchDoc.companyId;
+      }
+      if (destBranchDoc?.workspaceId) {
+        workspaceId = destBranchDoc.workspaceId;
+      }
     } catch {
       // ignore
     }
@@ -3242,6 +3257,12 @@ export const materializeConsignmentBatches = async (returnDoc, session = null) =
   const isAlreadyIngestedToStore = Boolean(returnDoc.ingestionDetails?.ingestedToStore);
 
   for (const item of returnDoc.items) {
+    const targetProductId = await resolveTargetWorkspaceProductId({
+      item,
+      returnDoc,
+      targetWorkspaceId: workspaceId,
+      session: session || null,
+    });
     const isBroken =
       item.sourceBin === "SCRAP_BROKEN" ||
       returnDoc.returnMotive === "BROKEN" ||
@@ -3264,7 +3285,7 @@ export const materializeConsignmentBatches = async (returnDoc, session = null) =
       const errantScrapBatches = await Batch.find({
         workspaceId,
         branch_id: destBranchId,
-        product: item.productId,
+        product: targetProductId,
         $or: [
           { sourceConsignmentId: returnDoc._id },
           { batchNo: `${cleanBatchNo} [FRESH_RETURN]` },
@@ -3286,7 +3307,7 @@ export const materializeConsignmentBatches = async (returnDoc, session = null) =
             {
               workspaceId,
               facility_id: destBranchId,
-              product_id: item.productId,
+              product_id: targetProductId,
             },
             { $inc: { scrapQty: -deduct } },
             { session: session || undefined }
@@ -3333,7 +3354,7 @@ export const materializeConsignmentBatches = async (returnDoc, session = null) =
         workspaceId,
         destCompanyId,
         destBranchId,
-        productId: item.productId,
+        productId: targetProductId,
         batchNo: originalBatchNo,
         sourcePurchaseBillId: sourceBatch?.purchaseBillId || item.purchaseBillId || null,
         candidateInvoiceNos: item.purchaseBillNo ? [item.purchaseBillNo] : [],
@@ -3351,7 +3372,7 @@ export const materializeConsignmentBatches = async (returnDoc, session = null) =
       let destBatch = await Batch.findOne({
         workspaceId,
         branch_id: destBranchId,
-        product: item.productId,
+        product: targetProductId,
         batchNo: cleanBatchNo,
         scrapType: { $in: ["NONE", null] },
       }).session(session || null);
@@ -3376,7 +3397,7 @@ export const materializeConsignmentBatches = async (returnDoc, session = null) =
         destBatch = new Batch({
           workspaceId,
           branch_id: destBranchId,
-          product: item.productId,
+          product: targetProductId,
           batchNo: cleanBatchNo,
           originalBatchNo,
           scrapType: "NONE",
@@ -3412,7 +3433,7 @@ export const materializeConsignmentBatches = async (returnDoc, session = null) =
       let destFacility = await ProductFacility.findOne({
         workspaceId,
         facility_id: destBranchId,
-        product_id: item.productId,
+        product_id: targetProductId,
       }).session(session || null);
 
       if (destFacility) {
@@ -3425,7 +3446,7 @@ export const materializeConsignmentBatches = async (returnDoc, session = null) =
         destFacility = new ProductFacility({
           workspaceId,
           facility_id: destBranchId,
-          product_id: item.productId,
+          product_id: targetProductId,
           total_qty_available: Number(item.returnQty),
           qoh: Number(item.returnQty),
           atp: Number(item.returnQty),
@@ -3450,7 +3471,7 @@ export const materializeConsignmentBatches = async (returnDoc, session = null) =
     let destBatch = await Batch.findOne({
       workspaceId,
       branch_id: destBranchId,
-      product: item.productId,
+      product: targetProductId,
       batchNo: targetBatchNo,
     }).session(session || null);
 
@@ -3479,7 +3500,7 @@ export const materializeConsignmentBatches = async (returnDoc, session = null) =
       destBatch = new Batch({
         workspaceId,
         branch_id: destBranchId,
-        product: item.productId,
+        product: targetProductId,
         batchNo: targetBatchNo,
         originalBatchNo,
         scrapType: resolvedScrapType,
@@ -3515,7 +3536,7 @@ export const materializeConsignmentBatches = async (returnDoc, session = null) =
     let destFacility = await ProductFacility.findOne({
       workspaceId,
       facility_id: destBranchId,
-      product_id: item.productId,
+      product_id: targetProductId,
     }).session(session || null);
 
     if (destFacility) {
@@ -3530,7 +3551,7 @@ export const materializeConsignmentBatches = async (returnDoc, session = null) =
       destFacility = new ProductFacility({
         workspaceId,
         facility_id: destBranchId,
-        product_id: item.productId,
+        product_id: targetProductId,
         total_qty_available: 0,
         qoh: 0,
         scrapQty: Number(item.returnQty),
@@ -3560,11 +3581,11 @@ const receiveReturnBox = async (
   workspaceId,
   userId
 ) => {
-  const returnDoc = await PurchaseReturn.findOne({
-    _id: returnId,
-    workspaceId: new mongoose.Types.ObjectId(workspaceId),
-    isDeleted: false,
-  });
+  const returnDoc = await findReturnForCompanyOrDestination(
+    returnId,
+    companyId,
+    workspaceId
+  );
 
   if (!returnDoc) {
     throw new ApiError(404, "Purchase return record not found");
@@ -3584,7 +3605,6 @@ const receiveReturnBox = async (
     const updated = await PurchaseReturn.findOneAndUpdate(
       {
         _id: returnDoc._id,
-        workspaceId: new mongoose.Types.ObjectId(workspaceId),
       },
       {
         $set: {
@@ -3615,6 +3635,88 @@ const receiveReturnBox = async (
   }
 };
 
+const findReturnForCompanyOrDestination = async (returnId, companyId, workspaceId) => {
+  const tenantOr = [{ "shippingDetails.destinationCompanyId": new mongoose.Types.ObjectId(companyId) }];
+  if (workspaceId && mongoose.Types.ObjectId.isValid(workspaceId)) {
+    tenantOr.unshift({
+      workspaceId: new mongoose.Types.ObjectId(workspaceId),
+      companyId: new mongoose.Types.ObjectId(companyId),
+    });
+  }
+  return PurchaseReturn.findOne({
+    _id: returnId,
+    isDeleted: false,
+    $or: tenantOr,
+  });
+};
+
+const resolveTargetWorkspaceProductId = async ({
+  item,
+  returnDoc,
+  targetWorkspaceId,
+  session = null,
+}) => {
+  if (!item?.productId || String(returnDoc.workspaceId) === String(targetWorkspaceId)) {
+    return new mongoose.Types.ObjectId(item.productId);
+  }
+
+  // 1. Check origin Sale Invoice referenced on the linked PurchaseBill for exact seller productId
+  if (item.purchaseBillId && mongoose.Types.ObjectId.isValid(item.purchaseBillId)) {
+    try {
+      const pb = await PurchaseBill.findById(item.purchaseBillId)
+        .select("originSaleInvoiceId")
+        .session(session)
+        .lean();
+      if (pb?.originSaleInvoiceId) {
+        const inv = await SalesInvoice.findOne({
+          _id: pb.originSaleInvoiceId,
+          workspaceId: targetWorkspaceId,
+          isDeleted: { $ne: true },
+        })
+          .select("items")
+          .session(session)
+          .lean();
+        const cleanItemBatch = stripBatchTags(item.batchNo).toLowerCase();
+        const itemNameLower = String(item.productName || "").trim().toLowerCase();
+        const matchedInvItem = (inv?.items || []).find((si) => {
+          const siBatch = stripBatchTags(si.batchNo || si.batch).toLowerCase();
+          const siName = String(si.name || si.productName || "").trim().toLowerCase();
+          return (
+            (cleanItemBatch && siBatch && siBatch === cleanItemBatch) ||
+            (itemNameLower && siName && siName === itemNameLower)
+          );
+        });
+        if (matchedInvItem?.productId) {
+          return new mongoose.Types.ObjectId(matchedInvItem.productId);
+        }
+      }
+    } catch {
+      // fallback below
+    }
+  }
+
+  // 2. Fallback to WorkspaceProduct in targetWorkspaceId matched by exact name
+  if (item.productName) {
+    try {
+      const wp = await WorkspaceProduct.findOne({
+        workspaceId: targetWorkspaceId,
+        name: { $regex: new RegExp(`^${escapeRegex(item.productName.trim())}$`, "i") },
+        isDeleted: { $ne: true },
+      })
+        .select("_id")
+        .session(session)
+        .lean();
+      if (wp?._id) {
+        return new mongoose.Types.ObjectId(wp._id);
+      }
+    } catch {
+      // fallback below
+    }
+  }
+
+  return new mongoose.Types.ObjectId(item.productId);
+};
+
 /**
  * Ingest Fresh General Return stock from a Debit Note directly into the active store's shelf inventory
  */
@@ -3625,11 +3727,11 @@ const ingestFreshStockToStore = async (
   workspaceId,
   userId
 ) => {
-  const returnDoc = await PurchaseReturn.findOne({
-    _id: returnId,
-    workspaceId: new mongoose.Types.ObjectId(workspaceId),
-    isDeleted: false,
-  });
+  const returnDoc = await findReturnForCompanyOrDestination(
+    returnId,
+    companyId,
+    workspaceId
+  );
 
   if (!returnDoc) {
     throw new ApiError(404, "Debit Note / Purchase Return record not found");
@@ -3689,7 +3791,12 @@ const ingestFreshStockToStore = async (
 
     for (const item of freshItems) {
       const cleanBatchNo = stripBatchTags(item.batchNo);
-      const productObjId = new mongoose.Types.ObjectId(item.productId);
+      const productObjId = await resolveTargetWorkspaceProductId({
+        item,
+        returnDoc,
+        targetWorkspaceId: workspaceObjId,
+        session,
+      });
       const qtyToIngest = Number(item.returnQty) || 0;
 
       if (qtyToIngest <= 0) continue;
@@ -3777,8 +3884,12 @@ const ingestFreshStockToStore = async (
         await facility.save({ session });
       }
 
-      // 3. Deduct scrap stock from any quarantine scrap bin batches (both origin and destination/consignment)
-      if (sourceBatch && (sourceBatch.scrapQty || 0) >= qtyToIngest) {
+      // 3. Deduct scrap stock from same-workspace quarantine scrap bin batches (never mutate foreign buyer workspace batches)
+      if (
+        String(returnDoc.workspaceId) === String(workspaceObjId) &&
+        sourceBatch &&
+        (sourceBatch.scrapQty || 0) >= qtyToIngest
+      ) {
         await Batch.updateOne(
           { _id: sourceBatch._id },
           { $inc: { scrapQty: -qtyToIngest } },
@@ -3867,11 +3978,11 @@ const quarantineScrapToStore = async (
   workspaceId,
   userId
 ) => {
-  const returnDoc = await PurchaseReturn.findOne({
-    _id: returnId,
-    workspaceId: new mongoose.Types.ObjectId(workspaceId),
-    isDeleted: false,
-  });
+  const returnDoc = await findReturnForCompanyOrDestination(
+    returnId,
+    companyId,
+    workspaceId
+  );
 
   if (!returnDoc) {
     throw new ApiError(404, "Debit Note / Purchase Return record not found");
@@ -3925,7 +4036,12 @@ const quarantineScrapToStore = async (
   try {
     for (const item of scrapItems) {
       const cleanBatchNo = stripBatchTags(item.batchNo);
-      const productObjId = new mongoose.Types.ObjectId(item.productId);
+      const productObjId = await resolveTargetWorkspaceProductId({
+        item,
+        returnDoc,
+        targetWorkspaceId: workspaceObjId,
+        session,
+      });
       const qtyToQuarantine = Math.max(0, Number(item.returnQty || item.qty || 0));
 
       if (qtyToQuarantine <= 0) continue;
