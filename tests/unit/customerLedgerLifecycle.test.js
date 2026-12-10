@@ -261,9 +261,15 @@ describe("Customer Ledger Lifecycle (Lazy B2C, Eager B2B, Subgroup Routing & Str
 
   it("postSaleAccounting should NOT create ledger account for Cash POS sale, but SHOULD lazily create one for Credit sale", async () => {
     const salesAcc = { _id: new mongoose.Types.ObjectId(), accountCode: "SALES-REVENUE" };
+    const salesClearingAcc = { _id: new mongoose.Types.ObjectId(), accountCode: "SYS-SALES-CLEARING" };
     const counterCashAcc = { _id: new mongoose.Types.ObjectId(), accountCode: "SYS-COUNTER-CASH" };
     const b2cLazyAcc = { _id: new mongoose.Types.ObjectId(), accountCode: "CUST-LAZY" };
 
+    jest.spyOn(accountRepository, "findAccountByCode").mockImplementation(async (_cid, code) => {
+      if (code === "SYS-SALES-CLEARING") return salesClearingAcc;
+      if (code === "SALES-REVENUE") return salesAcc;
+      return null;
+    });
     jest.spyOn(gstLedgerRepository, "createGstLedgerEntry").mockResolvedValue({});
     jest.spyOn(voucherNumberService, "generateVoucherNumber").mockResolvedValue("JV-0001");
     jest.spyOn(cashTransactionRepository, "getNextTransactionNumber").mockResolvedValue("CT-2627-00001");
@@ -342,7 +348,7 @@ describe("Customer Ledger Lifecycle (Lazy B2C, Eager B2B, Subgroup Routing & Str
         voucherType: "SALE",
         lines: expect.arrayContaining([
           expect.objectContaining({ accountId: b2cLazyAcc._id, debit: 400, credit: 0 }),
-          expect.objectContaining({ accountId: salesAcc._id, debit: 0, credit: 400 }),
+          expect.objectContaining({ accountId: salesClearingAcc._id, debit: 0, credit: 400 }),
         ]),
       }),
       expect.any(Object)

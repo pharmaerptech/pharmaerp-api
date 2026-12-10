@@ -47,13 +47,6 @@ const bankDepositSlipSchema = new mongoose.Schema(
       index: true,
     },
 
-    // Optional: links this slip to the day closing it was prepared within
-    dayClosingId: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: "DayClosing",
-      default: null,
-      index: true,
-    },
     // Links this slip to the Business Day it was prepared within.
     // Cannot create a slip without an open Business Day.
     businessDayId: {
@@ -308,8 +301,6 @@ bankDepositSlipSchema.index({
   isDeleted: 1,
 });
 
-// Day closing-linked slip lookup
-bankDepositSlipSchema.index({ dayClosingId: 1, status: 1, isDeleted: 1 });
 // Business Day-linked slip lookup
 bankDepositSlipSchema.index({ businessDayId: 1, status: 1, isDeleted: 1 });
 

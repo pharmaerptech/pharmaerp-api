@@ -456,6 +456,7 @@ describe("Task 6: Business Day Close Consolidation & Ledger Branch Filter Exempt
       status: "open",
       upiSettlementStatus: "SETTLED",
       cashSettlementStatus: "PENDING",
+      salesSettlementStatus: "SETTLED",
       actualClosedAt: new Date("2026-12-04T21:00:00Z"),
       save: jest.fn().mockResolvedValue(true),
     };

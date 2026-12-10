@@ -146,6 +146,13 @@ export const DEFAULT_ACCOUNTS = [
     openingBalanceType: "cr",
   },
   {
+    accountCode: "SALES-RETURNS",
+    accountName: "Sales Returns",
+    groupCode: "OPERATING_REVENUE",
+    category: "SALES",
+    openingBalanceType: "dr",
+  },
+  {
     accountCode: "SALES-DISCOUNT",
     accountName: "Sales Discount",
     groupCode: "OPERATING_REVENUE",

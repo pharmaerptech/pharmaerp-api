@@ -223,4 +223,51 @@ export const getCounterCashClearingAccount = async (
   );
 };
 
+/**
+ * Finds or creates the Daily Sales Clearing Account (Liability / Transit).
+ * Holds day-to-day bill & return financial legs until consolidated once at Business Day close.
+ */
+export const getSalesClearingAccount = async (
+  workspaceId,
+  companyId,
+  userId,
+  session = null,
+) => {
+  return findOrCreateSystemAccount(
+    workspaceId,
+    companyId,
+    userId,
+    "SYS-SALES-CLEARING",
+    "Daily Sales Clearing",
+    "LIABILITY",
+    "SALES",
+    "SYS-TRANSIT-LIABILITIES",
+    "Transit Liabilities",
+    session,
+  );
+};
+
+/**
+ * Finds or creates the Sales Returns contra-income Account.
+ */
+export const getSalesReturnsAccount = async (
+  workspaceId,
+  companyId,
+  userId,
+  session = null,
+) => {
+  return findOrCreateSystemAccount(
+    workspaceId,
+    companyId,
+    userId,
+    "SALES-RETURNS",
+    "Sales Returns",
+    "INCOME",
+    "SALES",
+    "OPERATING_REVENUE",
+    "Operating Revenue",
+    session,
+  );
+};
+
 export default findOrCreateSystemAccount;

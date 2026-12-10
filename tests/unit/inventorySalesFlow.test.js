@@ -48,6 +48,7 @@ describe("Task 4: Sales COGS <-> INVENTORY-STOCK & Sales Return Full Accounting"
   const lossAcc = { _id: new mongoose.Types.ObjectId(), accountCode: "EXPIRED-STOCK-LOSS", accountName: "Expired & Damaged Stock Write-off" };
   const salesAcc = { _id: new mongoose.Types.ObjectId(), accountCode: "SALES-REVENUE", accountName: "Sales Revenue" };
   const salesRetAcc = { _id: new mongoose.Types.ObjectId(), accountCode: "SALES-RETURNS", accountName: "Sales Return Account" };
+  const salesClearingAcc = { _id: new mongoose.Types.ObjectId(), accountCode: "SYS-SALES-CLEARING", accountName: "Daily Sales Clearing" };
   const cashAcc = { _id: new mongoose.Types.ObjectId(), accountCode: "SYS-COUNTER-CASH", accountName: "Daily Counter Cash Clearing" };
   const customerLedgerAccId = new mongoose.Types.ObjectId();
 
@@ -63,8 +64,10 @@ describe("Task 4: Sales COGS <-> INVENTORY-STOCK & Sales Return Full Accounting"
       else if (code === "EXPIRED-STOCK-LOSS") doc = lossAcc;
       else if (code === "SALES-REVENUE") doc = salesAcc;
       else if (code === "SALES-RETURNS") doc = salesRetAcc;
+      else if (code === "SYS-SALES-CLEARING") doc = salesClearingAcc;
       else if (code === "SYS-COUNTER-CASH") doc = cashAcc;
       return {
+        select: jest.fn().mockReturnThis(),
         session: jest.fn().mockResolvedValue(doc),
         then: (resolve, reject) => Promise.resolve(doc).then(resolve, reject),
       };
@@ -282,7 +285,7 @@ describe("Task 4: Sales COGS <-> INVENTORY-STOCK & Sales Return Full Accounting"
         direction: "DEBIT",
         amount: 300,
         referenceNumber: "RET-001",
-        counterpartyAccountId: salesRetAcc._id,
+        counterpartyAccountId: salesClearingAcc._id,
       })
     );
     expect(createJvSpy).toHaveBeenCalledTimes(1);
@@ -320,7 +323,7 @@ describe("Task 4: Sales COGS <-> INVENTORY-STOCK & Sales Return Full Accounting"
     expect(createJvSpy).toHaveBeenCalledTimes(2);
     expect(createJvSpy.mock.calls[0][3].lines).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ accountId: salesRetAcc._id.toString(), debit: 250, credit: 0 }),
+        expect.objectContaining({ accountId: salesClearingAcc._id.toString(), debit: 250, credit: 0 }),
         expect.objectContaining({ accountId: customerLedgerAccId.toString(), debit: 0, credit: 250 }),
       ])
     );

@@ -4,10 +4,15 @@ import { Shift } from "../shifts/shift.model.js";
 import ApiError from "../../../utils/ApiError.js";
 import BankAccount from "../../finance/treasury/bank-management/bank-accounts/models/bankAccount.model.js";
 import bankTransactionService from "../../finance/treasury/bank-management/bank-transactions/services/bankTransaction.service.js";
-import {
+import findOrCreateSystemAccount, {
   getUpiClearingAccount,
   getCounterCashClearingAccount,
+  getSalesClearingAccount,
+  getSalesReturnsAccount,
 } from "../../finance/treasury/shared/findOrCreateSystemAccount.js";
+import accountRepository from "../../finance/chart-of-accounts/repositories/account.repository.js";
+import SalesInvoice from "../../sales/invoices/models/invoice.model.js";
+import SalesReturn from "../../sales/returns/models/salesReturn.model.js";
 import CashTransaction from "../../finance/treasury/cash-management/cash-transactions/models/cashTransaction.model.js";
 import {
   CASH_TRANSACTION_DIRECTION,
@@ -538,6 +543,344 @@ export const consolidateBusinessDayCash = async (businessDay, userId, options = 
   }
 };
 
+const resolveSystemAccountByCode = async (
+  workspaceId,
+  companyId,
+  userId,
+  code,
+  name,
+  nature,
+  category,
+  groupCode,
+  groupName,
+  session
+) => {
+  return (
+    (await accountRepository.findAccountByCode(companyId, code, { session })) ||
+    findOrCreateSystemAccount(
+      workspaceId,
+      companyId,
+      userId,
+      code,
+      name,
+      nature,
+      category,
+      groupCode,
+      groupName,
+      session
+    )
+  );
+};
+
+const aggregateSalesDocs = (docs = [], absValues = false) => {
+  let grandTotal = 0;
+  let tax = 0;
+  let cogs = 0;
+  for (const doc of docs || []) {
+    const rawTotal = Number(doc?.grandTotal || 0);
+    const rawTax = Number(doc?.tax || 0);
+    grandTotal += absValues ? Math.abs(rawTotal) : rawTotal;
+    tax += absValues ? Math.abs(rawTax) : rawTax;
+    if (Array.isArray(doc?.items)) {
+      for (const item of doc.items) {
+        const rawCost = Number(item?.totalCost || 0);
+        cogs += absValues ? Math.abs(rawCost) : rawCost;
+      }
+    }
+  }
+  return { grandTotal, tax, cogs, count: (docs || []).length };
+};
+
+/**
+ * Consolidate all clearing-routed Sales Invoices and Sales Returns for a Business Day
+ * into ONE balanced Journal Voucher that zeroes SYS-SALES-CLEARING and splits
+ * ex-GST Sales Revenue (SALES-REVENUE), ex-GST Sales Returns (SALES-RETURNS),
+ * and net Output GST (TAX-PAYABLE).
+ */
+export const consolidateBusinessDaySales = async (businessDay, userId, options = {}) => {
+  if (!businessDay || businessDay.salesSettlementStatus === "SETTLED") {
+    return businessDay;
+  }
+
+  const providedSession = options.session || null;
+  const session = providedSession || (await mongoose.startSession());
+  if (!providedSession) {
+    session.startTransaction();
+  }
+
+  try {
+    const now = new Date();
+    const round2 = (n) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
+
+    // MongoDB replica sets reject concurrent Promise.all queries on a single ClientSession
+    // (especially while TxnState is STARTING_TRANSACTION → error code 117). Run sequentially.
+    const invoices = await SalesInvoice.find({
+      businessDayId: businessDay._id,
+      isDeleted: false,
+      status: { $nin: ["Cancelled", "cancelled"] },
+      isSalesClearing: true,
+    })
+      .select("invoiceNo grandTotal tax items")
+      .session(session)
+      .lean();
+
+    const returns = await SalesReturn.find({
+      businessDayId: businessDay._id,
+      isDeleted: false,
+      status: { $nin: ["Cancelled", "cancelled"] },
+      isSalesClearing: true,
+    })
+      .select("returnNo invoiceNo grandTotal tax items")
+      .session(session)
+      .lean();
+
+    if ((!invoices || invoices.length === 0) && (!returns || returns.length === 0)) {
+      if (!providedSession) {
+        await session.commitTransaction();
+        session.endSession();
+      }
+      businessDay.salesSettlementStatus = "NOT_APPLICABLE";
+      businessDay.salesSettledAt = now;
+      businessDay.salesSettledBy = userId;
+      businessDay.salesSettlementVoucherId = null;
+      businessDay.salesSettlementSummary = {
+        grossSalesGrandTotal: 0,
+        grossSalesTaxable: 0,
+        grossSalesTax: 0,
+        grossSalesCogs: 0,
+        invoiceCount: 0,
+        returnGrandTotal: 0,
+        returnTaxable: 0,
+        returnTax: 0,
+        returnCogs: 0,
+        returnCount: 0,
+        netSalesRevenue: 0,
+        netOutputGst: 0,
+        netCogs: 0,
+        grossProfit: 0,
+      };
+      return businessDay;
+    }
+
+    const salesAgg = aggregateSalesDocs(invoices, false);
+    const returnAgg = aggregateSalesDocs(returns, true);
+
+    const grossSalesGrandTotal = round2(salesAgg.grandTotal);
+    const grossSalesTax = round2(salesAgg.tax);
+    const grossSalesTaxable = round2(grossSalesGrandTotal - grossSalesTax);
+    const grossSalesCogs = round2(salesAgg.cogs);
+
+    const returnGrandTotal = round2(returnAgg.grandTotal);
+    const returnTax = round2(returnAgg.tax);
+    const returnTaxable = round2(returnGrandTotal - returnTax);
+    const returnCogs = round2(returnAgg.cogs);
+
+    const netSalesRevenue = round2(grossSalesTaxable - returnTaxable);
+    const netOutputGst = round2(grossSalesTax - returnTax);
+    const netCogs = round2(grossSalesCogs - returnCogs);
+    const grossProfit = round2(netSalesRevenue - netCogs);
+    const netClearingAmount = round2(grossSalesGrandTotal - returnGrandTotal);
+
+    const salesClearingAccount = await getSalesClearingAccount(
+      businessDay.workspaceId,
+      businessDay.companyId,
+      userId,
+      session
+    );
+    const salesRevenueAccount = await resolveSystemAccountByCode(
+      businessDay.workspaceId,
+      businessDay.companyId,
+      userId,
+      "SALES-REVENUE",
+      "Sales Revenue",
+      "INCOME",
+      "SALES",
+      "OPERATING_REVENUE",
+      "Operating Revenue",
+      session
+    );
+    const salesReturnsAccount =
+      returnTaxable !== 0
+        ? await getSalesReturnsAccount(
+            businessDay.workspaceId,
+            businessDay.companyId,
+            userId,
+            session
+          )
+        : null;
+    const taxAccount =
+      netOutputGst !== 0
+        ? await resolveSystemAccountByCode(
+            businessDay.workspaceId,
+            businessDay.companyId,
+            userId,
+            "TAX-PAYABLE",
+            "Sales Tax / GST Payable",
+            "LIABILITY",
+            "GST",
+            "CURRENT_LIABILITIES",
+            "Current Liabilities",
+            session
+          )
+        : null;
+
+    const lines = [];
+    const dayRef = businessDay.businessDayNo || businessDay._id;
+
+    if (netClearingAmount > 0 && salesClearingAccount) {
+      lines.push({
+        accountId: salesClearingAccount._id.toString(),
+        debit: netClearingAmount,
+        credit: 0,
+        narration: `Clear Daily Sales Clearing (${salesAgg.count} sales, ${returnAgg.count} returns) for BD ${dayRef}`,
+      });
+    } else if (netClearingAmount < 0 && salesClearingAccount) {
+      lines.push({
+        accountId: salesClearingAccount._id.toString(),
+        debit: 0,
+        credit: Math.abs(netClearingAmount),
+        narration: `Clear Net Sales Return Clearing (${salesAgg.count} sales, ${returnAgg.count} returns) for BD ${dayRef}`,
+      });
+    }
+
+    if (grossSalesTaxable > 0 && salesRevenueAccount) {
+      lines.push({
+        accountId: salesRevenueAccount._id.toString(),
+        debit: 0,
+        credit: grossSalesTaxable,
+        narration: `Consolidated Sales Revenue (Ex-GST, ${salesAgg.count} invoices) for BD ${dayRef}`,
+      });
+    } else if (grossSalesTaxable < 0 && salesRevenueAccount) {
+      lines.push({
+        accountId: salesRevenueAccount._id.toString(),
+        debit: Math.abs(grossSalesTaxable),
+        credit: 0,
+        narration: `Consolidated Sales Revenue adjustment for BD ${dayRef}`,
+      });
+    }
+
+    if (returnTaxable > 0 && salesReturnsAccount) {
+      lines.push({
+        accountId: salesReturnsAccount._id.toString(),
+        debit: returnTaxable,
+        credit: 0,
+        narration: `Consolidated Sales Returns (Ex-GST, ${returnAgg.count} returns) for BD ${dayRef}`,
+      });
+    } else if (returnTaxable < 0 && salesReturnsAccount) {
+      lines.push({
+        accountId: salesReturnsAccount._id.toString(),
+        debit: 0,
+        credit: Math.abs(returnTaxable),
+        narration: `Consolidated Sales Returns adjustment for BD ${dayRef}`,
+      });
+    }
+
+    if (netOutputGst > 0 && taxAccount) {
+      lines.push({
+        accountId: taxAccount._id.toString(),
+        debit: 0,
+        credit: netOutputGst,
+        narration: `Net Output GST (Sales Tax ₹${grossSalesTax.toFixed(2)} - Return Tax ₹${returnTax.toFixed(2)}) for BD ${dayRef}`,
+      });
+    } else if (netOutputGst < 0 && taxAccount) {
+      lines.push({
+        accountId: taxAccount._id.toString(),
+        debit: Math.abs(netOutputGst),
+        credit: 0,
+        narration: `Net Output GST reversal for BD ${dayRef}`,
+      });
+    }
+
+    // Reconcile any 0.01 float rounding artifact cleanly into the Sales Revenue line
+    const totalDebit = round2(lines.reduce((s, l) => s + Number(l.debit || 0), 0));
+    const totalCredit = round2(lines.reduce((s, l) => s + Number(l.credit || 0), 0));
+    const diff = round2(totalDebit - totalCredit);
+    if (diff !== 0 && salesRevenueAccount) {
+      const salesLine = lines.find((l) => l.accountId === salesRevenueAccount._id.toString());
+      if (salesLine && salesLine.credit > 0 && salesLine.credit + diff >= 0) {
+        salesLine.credit = round2(salesLine.credit + diff);
+      } else if (diff > 0) {
+        lines.push({
+          accountId: salesRevenueAccount._id.toString(),
+          debit: 0,
+          credit: diff,
+          narration: `Rounding adjustment for BD ${dayRef}`,
+        });
+      } else {
+        lines.push({
+          accountId: salesRevenueAccount._id.toString(),
+          debit: Math.abs(diff),
+          credit: 0,
+          narration: `Rounding adjustment for BD ${dayRef}`,
+        });
+      }
+    }
+
+    let voucherId = null;
+    if (lines.length >= 2) {
+      const voucherNumber = await voucherNumberService.generateVoucherNumber(
+        businessDay.companyId,
+        businessDay.workspaceId,
+        VOUCHER_TYPE.JOURNAL,
+        { session }
+      );
+
+      const createdJv = await journalVoucherService.createJournalVoucher(
+        businessDay.workspaceId,
+        businessDay.companyId,
+        userId,
+        {
+          voucherNumber,
+          voucherDate: businessDay.businessDate || now,
+          voucherType: VOUCHER_TYPE.JOURNAL,
+          referenceNumber: `BD-${dayRef}`,
+          narration: `Business Day ${dayRef} Consolidated Sales Revenue (Ex-GST ₹${grossSalesTaxable.toFixed(2)}, Returns ₹${returnTaxable.toFixed(2)}, Output GST ₹${netOutputGst.toFixed(2)})`,
+          status: VOUCHER_STATUS.POSTED,
+          lines,
+        },
+        { session }
+      );
+      voucherId = createdJv?._id || null;
+    }
+
+    if (!providedSession) {
+      await session.commitTransaction();
+      session.endSession();
+    }
+
+    businessDay.salesSettlementStatus = lines.length >= 2 ? "SETTLED" : "NOT_APPLICABLE";
+    businessDay.salesSettledAt = now;
+    businessDay.salesSettledBy = userId;
+    businessDay.salesSettlementVoucherId = voucherId;
+    businessDay.salesSettlementSummary = {
+      grossSalesGrandTotal,
+      grossSalesTaxable,
+      grossSalesTax,
+      grossSalesCogs,
+      invoiceCount: salesAgg.count,
+      returnGrandTotal,
+      returnTaxable,
+      returnTax,
+      returnCogs,
+      returnCount: returnAgg.count,
+      netSalesRevenue,
+      netOutputGst,
+      netCogs,
+      grossProfit,
+    };
+
+    return businessDay;
+  } catch (error) {
+    if (!providedSession) {
+      try {
+        await session.abortTransaction();
+      } catch {}
+      session.endSession();
+    }
+    throw error;
+  }
+};
+
 /**
  * Closes a Business Day.
  *
@@ -738,6 +1081,9 @@ export const closeBusinessDay = async (businessDayId, userId, payload = {}) => {
 
   // ── Consolidated Counter Cash Settlement across all shifts ────────────────
   await consolidateBusinessDayCash(businessDay, userId);
+
+  // ── Consolidated Sales Revenue & Output GST Settlement across the day ──────
+  await consolidateBusinessDaySales(businessDay, userId);
 
   if (note) businessDay.note = note;
 

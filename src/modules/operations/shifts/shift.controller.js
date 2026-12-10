@@ -1,7 +1,6 @@
 import asyncHandler from "../../../utils/asyncHandler.js";
 import ApiError from "../../../utils/ApiError.js";
 import { Shift } from "./shift.model.js";
-import { DayClosing } from "../day-closings/dayClosing.model.js";
 import {
   openShift as openShiftService,
   closeShift,
@@ -34,17 +33,7 @@ export const createShift = asyncHandler(async (req, res, next) => {
   }
 
   // Handle date selection: default today, optionally tomorrow
-  const { canonicalDate, dateFilter, dateStr } = getBusinessDateRange(req.body.date);
-  
-  // Guard: no shift if that date already has a closed day closing
-  const existingDC = await DayClosing.findOne({
-    branchId,
-    date: dateFilter,
-    status: { $ne: "cancelled" }
-  });
-  if (existingDC) {
-    return next(new ApiError(400, `Day closing already done for ${dateStr}. Cannot open shift.`));
-  }
+  const { canonicalDate } = getBusinessDateRange(req.body.date);
 
   // Check if branch cash is initialized
   const branchCash = await BranchCash.findOne({ branchId });

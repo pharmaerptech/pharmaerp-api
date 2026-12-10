@@ -22,6 +22,7 @@ import PaymentQr from "../../../finance/treasury/payment-qr/models/paymentQr.mod
 import {
   getUpiClearingAccount,
   getCounterCashClearingAccount,
+  getSalesClearingAccount,
 } from "../../../finance/treasury/shared/findOrCreateSystemAccount.js";
 
 import voucherNumberService from "../../../finance/journal-vouchers/services/voucherNumber.service.js";
@@ -629,22 +630,37 @@ const postSaleAccounting = async ({
   user,
   session,
 }) => {
-  // Concurrently resolve any missing reference accounts/company
-  const [
-    resolvedCompany,
-    resolvedSalesAccounts,
-    resolvedCashAccounts,
-    resolvedBankAccounts,
-    resolvedPrimaryBank,
-    resolvedDefaultBank,
-  ] = await Promise.all([
-    company ? Promise.resolve(company) : Company.findOne({ _id: companyId, workspaceId }).session(session),
-    salesAccountsResult ? Promise.resolve(salesAccountsResult) : accountRepository.getAccounts(workspaceId, companyId, { accountCategory: "SALES" }),
-    cashAccountsResult ? Promise.resolve(cashAccountsResult) : accountRepository.getAccounts(workspaceId, companyId, { accountCategory: "CASH" }),
-    bankAccountsResult ? Promise.resolve(bankAccountsResult) : accountRepository.getAccounts(workspaceId, companyId, { accountCategory: "BANK" }),
-    primaryBankAccount !== undefined ? Promise.resolve(primaryBankAccount) : BankAccount.findOne({ companyId, workspaceId, isDeleted: false, isActive: true, isPrimary: true }).session(session),
-    defaultBankAccount !== undefined ? Promise.resolve(defaultBankAccount) : BankAccount.findOne({ companyId, workspaceId, isDeleted: false, isActive: true }).session(session),
-  ]);
+  // Resolve any missing reference accounts/company sequentially (avoid concurrent session ops in MongoDB driver)
+  const resolvedCompany =
+    company || (await Company.findOne({ _id: companyId, workspaceId }).session(session));
+  const resolvedSalesAccounts =
+    salesAccountsResult ||
+    (await accountRepository.getAccounts(workspaceId, companyId, { accountCategory: "SALES" }));
+  const resolvedCashAccounts =
+    cashAccountsResult ||
+    (await accountRepository.getAccounts(workspaceId, companyId, { accountCategory: "CASH" }));
+  const resolvedBankAccounts =
+    bankAccountsResult ||
+    (await accountRepository.getAccounts(workspaceId, companyId, { accountCategory: "BANK" }));
+  const resolvedPrimaryBank =
+    primaryBankAccount !== undefined
+      ? primaryBankAccount
+      : await BankAccount.findOne({
+          companyId,
+          workspaceId,
+          isDeleted: false,
+          isActive: true,
+          isPrimary: true,
+        }).session(session);
+  const resolvedDefaultBank =
+    defaultBankAccount !== undefined
+      ? defaultBankAccount
+      : await BankAccount.findOne({
+          companyId,
+          workspaceId,
+          isDeleted: false,
+          isActive: true,
+        }).session(session);
 
   // 1. Auto-create GSTR-1 Entry for GST Ledger
   try {
@@ -705,21 +721,36 @@ const postSaleAccounting = async ({
     const isCashPaid = (String(invoice.paymentMethod).toLowerCase() === "cash" || Number(invoice.cashTendered) > 0) && String(invoice.status).toLowerCase() === "paid" && Number(invoice.grandTotal) > 0;
     const isUpiPaid = String(invoice.paymentMethod).toLowerCase() === "upi" && String(invoice.status).toLowerCase() === "paid" && Number(invoice.grandTotal) > 0;
 
-    let salesAccount = null;
-    if (resolvedSalesAccounts?.accounts && resolvedSalesAccounts.accounts.length > 0) {
-      const accounts = resolvedSalesAccounts.accounts;
-      salesAccount = accounts.find(a => a.accountCode === "SALES-REVENUE") 
-                  || accounts.find(a => String(a.accountName).toLowerCase().includes("revenue")) 
-                  || accounts[0];
-    }
+    const salesClearingAccount =
+      resolvedSalesAccounts?.accounts?.find(
+        (a) => a.accountCode === "SYS-SALES-CLEARING"
+      ) ||
+      (await getSalesClearingAccount(
+        invoice.workspaceId,
+        invoice.companyId,
+        user?._id,
+        session
+      ));
+
+    let salesAccount = salesClearingAccount;
     if (!salesAccount) {
-      salesAccount = await accountRepository.findAccountByCode(invoice.companyId, "SALES-REVENUE", { session });
-    }
-    if (!salesAccount) {
-      const anyIncome = await accountRepository.getAccounts(invoice.workspaceId, invoice.companyId, { accountNature: "INCOME" }, { session });
-      if (anyIncome?.accounts?.length > 0) {
-        salesAccount = anyIncome.accounts[0];
+      if (resolvedSalesAccounts?.accounts && resolvedSalesAccounts.accounts.length > 0) {
+        const accounts = resolvedSalesAccounts.accounts;
+        salesAccount = accounts.find(a => a.accountCode === "SALES-REVENUE") 
+                    || accounts.find(a => String(a.accountName).toLowerCase().includes("revenue")) 
+                    || accounts[0];
       }
+      if (!salesAccount) {
+        salesAccount = await accountRepository.findAccountByCode(invoice.companyId, "SALES-REVENUE", { session });
+      }
+      if (!salesAccount) {
+        const anyIncome = await accountRepository.getAccounts(invoice.workspaceId, invoice.companyId, { accountNature: "INCOME" }, { session });
+        if (anyIncome?.accounts?.length > 0) {
+          salesAccount = anyIncome.accounts[0];
+        }
+      }
+    } else if (invoice && typeof invoice === "object") {
+      invoice.isSalesClearing = true;
     }
 
     if (salesAccount) {
@@ -1554,13 +1585,20 @@ const recordCustomerSale = async (customerId, saleData, companyId, workspaceId, 
   }
 
   // ── BUSINESS DAY & SHIFT GATEKEEPER ENFORCEMENT ───────────────────────────
-  // A sale bill CANNOT be created unless there is an OPEN Business Day
-  // and an OPEN Shift for this branch. This prevents stale/bypassed billing
-  // if another user or browser session closed the shift or business day.
+  // A sale bill CANNOT be created unless there is a resolved branch,
+  // an OPEN Business Day, and an OPEN Shift for this branch. This prevents
+  // stale/bypassed billing if another user or session closed the shift or day.
   let resolvedShiftId = null;
   let resolvedBusinessDayId = null;
 
-  if (resolvedBranchId) {
+  if (!resolvedBranchId) {
+    throw new ApiError(
+      400,
+      "Cannot create sale bill. A valid branch with an open Business Day and open Shift is required."
+    );
+  }
+
+  {
     // 1. Concurrently fetch active Business Day and candidate Shift
     const [activeBusinessDay, candidateShift] = await Promise.all([
       BusinessDay.findOne({
@@ -1862,6 +1900,7 @@ const recordCustomerSale = async (customerId, saleData, companyId, workspaceId, 
     businessDayId: resolvedBusinessDayId || null,
     billingMode: effectiveBillingMode,
     isInterCompany: isInterCompanySale,
+    isSalesClearing: true,
     destinationCompanyId,
     inwardStatus,
     subtotal: saleData.subtotal || 0,
@@ -2027,21 +2066,36 @@ const updateCustomerSale = async (invoiceId, customerId, saleData, companyId, wo
       throw new ApiError(400, "Cannot edit a cancelled invoice");
     }
 
-    // Shift-gate and Business Day-gate check
-    if (existingInvoice.branchId) {
-      const openBusinessDay = await BusinessDay.findOne({
-        branchId: existingInvoice.branchId,
-        status: "open",
-      }).session(session);
+    // Shift-gate and Business Day-gate check (mandatory, prevents post-day-close edits)
+    if (!existingInvoice.branchId) {
+      throw new ApiError(
+        400,
+        "Cannot edit sale bill without an active branch, Business Day, and open Shift."
+      );
+    }
 
-      if (!openBusinessDay) {
-        throw new ApiError(400, "Cannot edit sale bill. The Business Day is closed for this branch.");
-      }
+    const openBusinessDay = await BusinessDay.findOne({
+      branchId: existingInvoice.branchId,
+      status: "open",
+    }).session(session);
+
+    if (!openBusinessDay) {
+      throw new ApiError(400, "Cannot edit sale bill. The Business Day is closed for this branch.");
+    }
+
+    if (
+      existingInvoice.businessDayId &&
+      existingInvoice.businessDayId.toString() !== openBusinessDay._id.toString()
+    ) {
+      throw new ApiError(
+        403,
+        "Cannot edit an invoice after its Business Day has closed."
+      );
     }
 
     if (existingInvoice.shiftId) {
       const shift = await Shift.findById(existingInvoice.shiftId).session(session);
-      if (shift && shift.status !== "open") {
+      if (!shift || shift.status !== "open") {
         throw new ApiError(403, "Cannot edit an invoice after its shift is closed");
       }
     }
@@ -2241,6 +2295,7 @@ const updateCustomerSale = async (invoiceId, customerId, saleData, companyId, wo
       existingInvoice.creditNoteAllocations = [];
     }
 
+    existingInvoice.isSalesClearing = true;
     await existingInvoice.save({ session });
 
     // 6. Post new accounting & treasury entries

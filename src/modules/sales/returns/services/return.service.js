@@ -34,6 +34,7 @@ import journalVoucherService from "../../../finance/journal-vouchers/services/jo
 import cashTransactionRepository from "../../../finance/treasury/cash-management/cash-transactions/repositories/cashTransaction.repository.js";
 import customerAdvanceService from "../../../parties/customers/services/customerAdvance.service.js";
 import inventoryAccountingService from "../../../finance/inventory-accounting/inventoryAccounting.service.js";
+import { getSalesClearingAccount } from "../../../finance/treasury/shared/findOrCreateSystemAccount.js";
 
 const resolveSalesReturnAccount = async (workspaceId, companyId, session = null) => {
   const findAcc = async (query) => {
@@ -70,9 +71,22 @@ export const postReturnAccounting = async ({
   const grandTotal = Number(savedReturn?.grandTotal || 0);
   let cashRefundHandled = false;
 
-  // 1. Financial refund / credit leg
+  // 1. Financial refund / credit leg (routed to SYS-SALES-CLEARING until Business Day close)
   if (grandTotal > 0) {
-    const salesReturnAccount = await resolveSalesReturnAccount(resolvedWs, resolvedComp, session);
+    const salesClearingAccount = await getSalesClearingAccount(
+      resolvedWs,
+      resolvedComp,
+      user?._id || null,
+      session
+    );
+    const salesReturnAccount =
+      salesClearingAccount ||
+      (await resolveSalesReturnAccount(resolvedWs, resolvedComp, session));
+
+    if (salesClearingAccount && savedReturn && typeof savedReturn === "object") {
+      savedReturn.isSalesClearing = true;
+    }
+
     if (salesReturnAccount) {
       if (returnType === "cash_refund" && resolvedBranchId) {
         const refNo = savedReturn.invoiceNo || savedReturn.returnNo;
@@ -756,7 +770,14 @@ const recordCustomerReturn = async (
     let resolvedShiftId = returnData.shiftId || null;
     let resolvedBusinessDayId = null;
 
-    if (resolvedBranchId) {
+    if (!resolvedBranchId) {
+      throw new ApiError(
+        400,
+        "Cannot process return. A valid branch with an open Business Day and open Shift is required."
+      );
+    }
+
+    {
       const [activeBusinessDay, candidateShift] = await Promise.all([
         BusinessDay.findOne({
           branchId: resolvedBranchId,
@@ -1052,6 +1073,7 @@ const recordCustomerReturn = async (
       creditStatus: "NA",
       creditPaidAmount: 0,
       creditTransactionId: null,
+      isSalesClearing: true,
       items: Array.isArray(returnData.items) ? returnData.items : [],
       doctor: returnData.doctor || null,
       doctorId: returnData.doctorId || null,

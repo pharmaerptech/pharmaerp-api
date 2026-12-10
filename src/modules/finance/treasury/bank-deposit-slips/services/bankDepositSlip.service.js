@@ -286,25 +286,6 @@ const createBankDepositSlip = async (
       session,
     );
 
-    // ── 8. Auto-link open day closing (Legacy) ────────────────────────────────────
-    let resolvedDayClosingId = payload.dayClosingId || null;
-    if (!resolvedDayClosingId && branchId) {
-      try {
-        const { DayClosing } = await import(
-          "../../../../operations/day-closings/dayClosing.model.js"
-        );
-        const activeDayClosing = await DayClosing.findOne({
-          companyId,
-          workspaceId,
-          branchId,
-          status: { $in: ["draft", "open"] },
-        }).select("_id").session(session);
-        if (activeDayClosing) resolvedDayClosingId = activeDayClosing._id;
-      } catch (dcErr) {
-        console.warn("[BankDepositSlip] Could not auto-link day closing:", dcErr.message);
-      }
-    }
-
     // ── 8. Auto-link open Business Day (required) ─────────────────────────
     let resolvedBusinessDayId = payload.businessDayId || null;
 
@@ -345,7 +326,6 @@ const createBankDepositSlip = async (
         workspaceId,
         companyId,
         branchId,
-        dayClosingId: resolvedDayClosingId,
         businessDayId: resolvedBusinessDayId,
         slipNumber,
         slipDate: new Date(slipDate),

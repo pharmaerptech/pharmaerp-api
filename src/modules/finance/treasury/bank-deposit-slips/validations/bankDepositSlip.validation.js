@@ -69,7 +69,6 @@ export const createBankDepositSlipSchema = Joi.object({
 
   narration: Joi.string().trim().max(500).allow(null, "").optional(),
 
-  dayClosingId: objectId.allow(null, "").optional(),
   businessDayId: objectId.allow(null, "").optional(),
 });
 
@@ -109,7 +108,6 @@ export const getBankDepositSlipsQuerySchema = Joi.object({
   fromCashAccountId: objectId.optional(),
   toBankAccountId: objectId.optional(),
   branchId: Joi.string().trim().allow("all", "", null).optional(),
-  dayClosingId: objectId.allow(null, "").optional(),
   businessDayId: objectId.allow(null, "").optional(),
 
   startDate: Joi.date().optional(),
