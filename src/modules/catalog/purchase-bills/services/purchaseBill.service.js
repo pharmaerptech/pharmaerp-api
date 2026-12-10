@@ -19,6 +19,32 @@ import SalesInvoice from "../../../sales/invoices/models/invoice.model.js";
 import CreditNote from "../../../sales/credit-notes/models/creditNote.model.js";
 import CustomerCreditTransaction from "../../../parties/customers/models/customerCreditTransaction.model.js";
 import { CREDIT_NOTE_STATUS } from "../../../sales/credit-notes/constants/creditNote.constant.js";
+import BranchCash from "../../../finance/treasury/cash-management/branch-cash/models/branchCash.model.js";
+import inventoryAccountingService from "../../../finance/inventory-accounting/inventoryAccounting.service.js";
+
+const resolveSupplierPaymentCashAccount = async (workspaceId, companyId, branchId = null) => {
+  if (branchId) {
+    const branchCash = await BranchCash.findOne({ workspaceId, companyId, branchId, isActive: true });
+    if (branchCash?.ledgerAccountId) {
+      const branchCashAccount = await Account.findOne({
+        _id: branchCash.ledgerAccountId,
+        workspaceId,
+        companyId,
+      });
+      if (branchCashAccount) return branchCashAccount;
+    }
+  }
+
+  return (
+    (await Account.findOne({ workspaceId, companyId, accountCode: "CASH" })) ||
+    (await Account.findOne({
+      workspaceId,
+      companyId,
+      accountCategory: "CASH",
+      accountCode: { $nin: ["SYS-COUNTER-CASH", "SYS-CASH-IN-TRANSIT"] },
+    }))
+  );
+};
 
 const formatExpiry = (val) => {
   if (!val) return "";
@@ -503,8 +529,17 @@ const ingestPurchaseBill = async (billId, workspaceId, companyId, branchId, user
     }
 
     let batch = await Batch.findOne(batchFilter);
+    const incomingUnitCost = inventoryAccountingService.computePurchaseItemUnitCost(item, bill);
 
     if (batch) {
+      const previousQty = Math.max(0, Number(batch.batchQty || 0));
+      const previousUnitCost = Number(batch.unitCost || batch.rate || batch.pts || 0);
+      batch.unitCost = inventoryAccountingService.computeWeightedAverageUnitCost(
+        previousQty,
+        previousUnitCost,
+        totalIngestQty,
+        incomingUnitCost
+      );
       batch.batchQty += totalIngestQty;
       // Update rates from the latest purchase bill
       batch.mrp = item.mrp || batch.mrp;
@@ -528,6 +563,7 @@ const ingestPurchaseBill = async (billId, workspaceId, companyId, branchId, user
         batchQty: totalIngestQty,
         mrp: item.mrp || 0,
         rate: item.rate || 0,
+        unitCost: incomingUnitCost,
         rateA: item.rateA || 0,
         rateB: item.rateB || 0,
         rateC: item.rateC || 0,
@@ -607,18 +643,19 @@ const ingestPurchaseBill = async (billId, workspaceId, companyId, branchId, user
   console.log("Creating journal voucher for purchase...");
   try {
     const supplier = await Supplier.findById(bill.supplierId);
-    let cogsAccount = await Account.findOne({ workspaceId, companyId, accountCode: "COGS" }) || await Account.findOne({ workspaceId, companyId, accountCategory: "PURCHASE" });
-    let taxAccount = await Account.findOne({ workspaceId, companyId, accountCode: "TAX-PAYABLE" }) || await Account.findOne({ workspaceId, companyId, accountCategory: "GST" });
+    const { inventoryAccount, cogsAccount, taxAccount } =
+      await inventoryAccountingService.resolveInventoryAccounts(workspaceId, companyId, userId);
+    const stockAccount = inventoryAccount || cogsAccount;
 
-    if (supplier && supplier.ledgerAccountId && cogsAccount) {
+    if (supplier && supplier.ledgerAccountId && stockAccount) {
       const lines = [];
-      const cogsAmount = bill.taxableAfterExtraDisc > 0 ? bill.taxableAfterExtraDisc : bill.taxableSubtotal;
+      const stockAmount = bill.taxableAfterExtraDisc > 0 ? bill.taxableAfterExtraDisc : bill.taxableSubtotal;
       
       lines.push({
-        accountId: cogsAccount._id.toString(),
-        debit: cogsAmount,
+        accountId: stockAccount._id.toString(),
+        debit: stockAmount,
         credit: 0,
-        narration: `Purchase against bill ${bill.purchaseBillNo}`,
+        narration: `Medicine Stock Purchase against bill ${bill.purchaseBillNo}`,
       });
 
       if (taxAccount && bill.totalGst > 0) {
@@ -638,8 +675,11 @@ const ingestPurchaseBill = async (billId, workspaceId, companyId, branchId, user
       });
 
       if (bill.amountPaid && bill.amountPaid > 0) {
-        let paymentAccount = await Account.findOne({ workspaceId, companyId, accountCode: "CASH" }) 
-                          || await Account.findOne({ workspaceId, companyId, accountCategory: "CASH" });
+        const paymentAccount = await resolveSupplierPaymentCashAccount(
+          workspaceId,
+          companyId,
+          effectiveBranchId
+        );
         if (paymentAccount) {
           lines.push({
             accountId: paymentAccount._id.toString(),
@@ -755,9 +795,7 @@ const payPurchaseBill = async (billId, workspaceId, companyId, userId, payload) 
   if (accountId) {
     paymentAccount = await Account.findOne({ _id: accountId, workspaceId, companyId });
   } else {
-    // Default to a generic CASH account
-    paymentAccount = await Account.findOne({ workspaceId, companyId, accountCode: "CASH" }) 
-                  || await Account.findOne({ workspaceId, companyId, accountCategory: "CASH" });
+    paymentAccount = await resolveSupplierPaymentCashAccount(workspaceId, companyId, bill.branchId || null);
   }
 
   if (!paymentAccount) {
@@ -839,14 +877,13 @@ const payPurchaseBill = async (billId, workspaceId, companyId, userId, payload) 
 /**
  * Shared helper: resolve Financial Account by payment mode (CASH / UPI / BANK) for a company
  */
-const resolveCompanyPaymentAccount = async (workspaceId, targetCompanyId, mode) => {
+const resolveCompanyPaymentAccount = async (workspaceId, targetCompanyId, mode, branchId = null) => {
   const normalized = String(mode || "").toUpperCase();
   if (normalized === "BANK" || normalized === "CHEQUE") {
     return (
       (await Account.findOne({ workspaceId, companyId: targetCompanyId, accountCode: "BANK" })) ||
       (await Account.findOne({ workspaceId, companyId: targetCompanyId, accountCategory: "BANK" })) ||
-      (await Account.findOne({ workspaceId, companyId: targetCompanyId, accountCode: "CASH" })) ||
-      (await Account.findOne({ workspaceId, companyId: targetCompanyId, accountCategory: "CASH" }))
+      (await resolveSupplierPaymentCashAccount(workspaceId, targetCompanyId, branchId))
     );
   }
   if (normalized === "UPI") {
@@ -854,13 +891,10 @@ const resolveCompanyPaymentAccount = async (workspaceId, targetCompanyId, mode) 
       (await Account.findOne({ workspaceId, companyId: targetCompanyId, accountCode: "UPI" })) ||
       (await Account.findOne({ workspaceId, companyId: targetCompanyId, accountCategory: "BANK" })) ||
       (await Account.findOne({ workspaceId, companyId: targetCompanyId, accountCode: "BANK" })) ||
-      (await Account.findOne({ workspaceId, companyId: targetCompanyId, accountCategory: "CASH" }))
+      (await resolveSupplierPaymentCashAccount(workspaceId, targetCompanyId, branchId))
     );
   }
-  return (
-    (await Account.findOne({ workspaceId, companyId: targetCompanyId, accountCode: "CASH" })) ||
-    (await Account.findOne({ workspaceId, companyId: targetCompanyId, accountCategory: "CASH" }))
-  );
+  return resolveSupplierPaymentCashAccount(workspaceId, targetCompanyId, branchId);
 };
 
 /**
@@ -1401,7 +1435,7 @@ const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => 
   const hasCreditNotes = Array.isArray(creditNoteIds) && creditNoteIds.length > 0;
   const isCreditNoteMode = paymentMode === "CREDIT_NOTE" || hasCreditNotes;
 
-  const getAccountForMode = (mode) => resolveCompanyPaymentAccount(workspaceId, companyId, mode);
+  const getAccountForMode = (mode) => resolveCompanyPaymentAccount(workspaceId, companyId, mode, payload.branchId || null);
 
   let paymentAccount = null;
   if (!isCreditNoteMode || hasCreditNotes) {
@@ -1525,48 +1559,66 @@ const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => 
       });
       remainingToRedeem = Math.round((remainingToRedeem - deduct) * 100) / 100;
 
-      // Debit Supplier Payable account (reduces CR payable balance) and Credit COGS/Return offset
+      // Avoid double-debiting supplier if the linked Purchase Return / Credit Note already posted a PURCHASE_RETURN JV
       try {
-        const { ensureSupplierLedgerAccount } = await import(
-          "../../../parties/suppliers/services/supplier.service.js"
-        );
-        const supplierAccountId = await ensureSupplierLedgerAccount(
-          supplier,
-          companyId,
-          workspaceId,
-          userId
-        );
+        let existingJvId = cn.journalVoucherId || null;
+        if (!existingJvId && cn.sourceReturnId) {
+          const { default: PurchaseReturnModel } = await import(
+            "../../purchase-returns/models/purchaseReturn.model.js"
+          );
+          const linkedPr = await PurchaseReturnModel.findById(cn.sourceReturnId)
+            .select("journalVoucherId")
+            .lean();
+          existingJvId = linkedPr?.journalVoucherId || null;
+        }
 
-        const { ensurePurchaseAccounts } = await import(
-          "../../purchase-returns/services/purchaseReturn.service.js"
-        );
-        const { cogsAccount } = await ensurePurchaseAccounts(workspaceId, companyId, userId);
-
-        if (supplierAccountId && cogsAccount) {
-          const jv = await journalVoucherService.createJournalVoucher(workspaceId, companyId, userId, {
-            lines: [
-              {
-                accountId: supplierAccountId.toString(),
-                debit: Number(deduct),
-                credit: 0,
-                narration: `Credit Note #${cn.creditNoteNo} adjusted against Purchase Bills (${allocatedBillNos.join(", ")})`,
-              },
-              {
-                accountId: cogsAccount._id.toString(),
-                debit: 0,
-                credit: Number(deduct),
-                narration: `Credit Note #${cn.creditNoteNo} settlement adjustment`,
-              },
-            ],
-            voucherDate: paymentDate ? new Date(paymentDate) : new Date(),
-            voucherType: VOUCHER_TYPE.CREDIT_NOTE,
-            referenceNumber: cn.creditNoteNo,
-            narration: `Credit Note #${cn.creditNoteNo} adjusted against Purchase Bills (${allocatedBillNos.join(", ")})`,
-            status: VOUCHER_STATUS.POSTED,
-          });
-          if (jv?._id && !cn.journalVoucherId) {
-            cn.journalVoucherId = jv._id;
+        if (existingJvId) {
+          if (!cn.journalVoucherId) {
+            cn.journalVoucherId = existingJvId;
             await cn.save();
+          }
+        } else {
+          const { ensureSupplierLedgerAccount } = await import(
+            "../../../parties/suppliers/services/supplier.service.js"
+          );
+          const supplierAccountId = await ensureSupplierLedgerAccount(
+            supplier,
+            companyId,
+            workspaceId,
+            userId
+          );
+
+          const { ensurePurchaseAccounts } = await import(
+            "../../purchase-returns/services/purchaseReturn.service.js"
+          );
+          const { cogsAccount } = await ensurePurchaseAccounts(workspaceId, companyId, userId);
+
+          if (supplierAccountId && cogsAccount) {
+            const jv = await journalVoucherService.createJournalVoucher(workspaceId, companyId, userId, {
+              lines: [
+                {
+                  accountId: supplierAccountId.toString(),
+                  debit: Number(deduct),
+                  credit: 0,
+                  narration: `Credit Note #${cn.creditNoteNo} adjusted against Purchase Bills (${allocatedBillNos.join(", ")})`,
+                },
+                {
+                  accountId: cogsAccount._id.toString(),
+                  debit: 0,
+                  credit: Number(deduct),
+                  narration: `Credit Note #${cn.creditNoteNo} settlement adjustment`,
+                },
+              ],
+              voucherDate: paymentDate ? new Date(paymentDate) : new Date(),
+              voucherType: VOUCHER_TYPE.CREDIT_NOTE,
+              referenceNumber: cn.creditNoteNo,
+              narration: `Credit Note #${cn.creditNoteNo} adjusted against Purchase Bills (${allocatedBillNos.join(", ")})`,
+              status: VOUCHER_STATUS.POSTED,
+            });
+            if (jv?._id && !cn.journalVoucherId) {
+              cn.journalVoucherId = jv._id;
+              await cn.save();
+            }
           }
         }
       } catch (jvErr) {

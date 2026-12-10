@@ -56,12 +56,19 @@ describe("Chart of Accounts Seeder", () => {
       isDeleted: false,
     });
 
-    // Verify root groups were inserted
+    // Verify root groups were inserted without CASH_BANK
+    const firstInsertGroups = AccountGroup.insertMany.mock.calls[0][0];
+    expect(firstInsertGroups.some((g) => g.groupCode === "CASH_BANK")).toBe(false);
     expect(AccountGroup.insertMany).toHaveBeenNthCalledWith(
       1,
       expect.arrayContaining([
         expect.objectContaining({
-          groupCode: "CASH_BANK",
+          groupCode: "BANK_ACCOUNTS",
+          parentGroupId: null,
+          isSystemGroup: true,
+        }),
+        expect.objectContaining({
+          groupCode: "SUNDRY_DEBTORS",
           parentGroupId: null,
           isSystemGroup: true,
         }),
@@ -69,25 +76,34 @@ describe("Chart of Accounts Seeder", () => {
       { session: null }
     );
 
-    // Verify sub-groups were inserted referencing parents
+    // Verify sub-groups were inserted referencing parents (Sundry Debtors -> B2C & B2B)
     expect(AccountGroup.insertMany).toHaveBeenNthCalledWith(
       2,
       expect.arrayContaining([
         expect.objectContaining({
-          groupCode: "BANK_ACCOUNTS",
-          parentGroupId: "mock-group-id-CASH_BANK",
+          groupCode: "SUNDRY_DEBTORS_B2C",
+          parentGroupId: "mock-group-id-SUNDRY_DEBTORS",
+          isSystemGroup: true,
+        }),
+        expect.objectContaining({
+          groupCode: "SUNDRY_DEBTORS_B2B",
+          parentGroupId: "mock-group-id-SUNDRY_DEBTORS",
           isSystemGroup: true,
         }),
       ]),
       { session: null }
     );
 
+    // Verify PETTY-CASH and COUNTER-CASH are no longer seeded
+    const seededAccounts = Account.insertMany.mock.calls[0][0];
+    expect(seededAccounts.some((a) => ["PETTY-CASH", "COUNTER-CASH"].includes(a.accountCode))).toBe(false);
+
     // Verify standard accounts were inserted with proper system flags and mapped groups
     expect(Account.insertMany).toHaveBeenCalledWith(
       expect.arrayContaining([
         expect.objectContaining({
-          accountCode: "PETTY-CASH",
-          accountGroupId: "mock-group-id-CASH_BANK",
+          accountCode: "INVENTORY-STOCK",
+          accountGroupId: "mock-group-id-CURRENT_ASSETS",
           isSystemAccount: true,
           accountNature: "ASSET",
         }),

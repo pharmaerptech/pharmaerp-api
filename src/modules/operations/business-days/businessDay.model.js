@@ -235,19 +235,77 @@ const businessDaySchema = new mongoose.Schema(
       },
     ],
 
+    // ── Consolidated Counter Cash Settlement (populated at Business Day Close) ─
+    cashSettlementStatus: {
+      type: String,
+      enum: ["PENDING", "SETTLED", "NOT_APPLICABLE"],
+      default: "PENDING",
+      index: true,
+    },
+    cashSettledAt: {
+      type: Date,
+      default: null,
+    },
+    cashSettledBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    cashSettlementVoucherId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "JournalVoucher",
+      default: null,
+    },
+    cashSettlementSummary: {
+      grossCashIn: { type: Number, default: 0 },
+      grossCashOut: { type: Number, default: 0 },
+      netCash: { type: Number, default: 0 },
+      transactionCount: { type: Number, default: 0 },
+    },
+
+    // ── Consolidated Sales Revenue & Output GST Settlement (Business Day Close) ──
+    salesSettlementStatus: {
+      type: String,
+      enum: ["PENDING", "SETTLED", "NOT_APPLICABLE"],
+      default: "PENDING",
+      index: true,
+    },
+    salesSettledAt: {
+      type: Date,
+      default: null,
+    },
+    salesSettledBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    salesSettlementVoucherId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "JournalVoucher",
+      default: null,
+    },
+    salesSettlementSummary: {
+      grossSalesGrandTotal: { type: Number, default: 0 },
+      grossSalesTaxable: { type: Number, default: 0 },
+      grossSalesTax: { type: Number, default: 0 },
+      grossSalesCogs: { type: Number, default: 0 },
+      invoiceCount: { type: Number, default: 0 },
+      returnGrandTotal: { type: Number, default: 0 },
+      returnTaxable: { type: Number, default: 0 },
+      returnTax: { type: Number, default: 0 },
+      returnCogs: { type: Number, default: 0 },
+      returnCount: { type: Number, default: 0 },
+      netSalesRevenue: { type: Number, default: 0 },
+      netOutputGst: { type: Number, default: 0 },
+      netCogs: { type: Number, default: 0 },
+      grossProfit: { type: Number, default: 0 },
+    },
+
     // ── Notes ─────────────────────────────────────────────────────────────────
     note: {
       type: String,
       trim: true,
       default: "",
-    },
-
-    // ── Migration Reference (kept for traceability only) ─────────────────────
-    /** References the old DayClosing._id this record was migrated from. Null for new records. */
-    _legacyDayClosingId: {
-      type: mongoose.Schema.Types.ObjectId,
-      default: null,
-      index: true,
     },
   },
   { timestamps: true }

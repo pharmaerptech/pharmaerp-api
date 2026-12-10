@@ -8,6 +8,20 @@ import {
 } from "../constants/branchCash.constant.js";
 import findOrCreateSystemAccount from "../../../shared/findOrCreateSystemAccount.js";
 
+const resolveCounterCashClearingAccount = (workspaceId, companyId, userId, session = null) =>
+  findOrCreateSystemAccount(
+    workspaceId,
+    companyId,
+    userId,
+    "SYS-COUNTER-CASH",
+    "Daily Counter Cash Clearing",
+    "ASSET",
+    "CASH",
+    "SYS-TRANSIT-ASSETS",
+    "Transit Assets",
+    session,
+  );
+
 // ─────────────────────────────────────────────────────────────────────────────
 // PRIVATE HELPERS
 // ─────────────────────────────────────────────────────────────────────────────
@@ -87,7 +101,7 @@ const getOpenShift = async (branchId, companyId, session) => {
     "../../../../../operations/shifts/shift.model.js"
   );
   return Shift.findOne({ branchId, companyId, status: "open" })
-    .select("_id")
+    .select("_id businessDayId")
     .session(session);
 };
 
@@ -1103,7 +1117,12 @@ const withdrawCash = async (workspaceId, companyId, userId, payload) => {
     }
 
     // Log the withdrawal on the open shift (if any)
-    const activeShift = await getOpenShift(branchId, companyId, session);
+    let activeShift = null;
+    try {
+      activeShift = await getOpenShift(branchId, companyId, session);
+    } catch {
+      activeShift = null;
+    }
     if (activeShift) {
       const { Shift } = await import("../../../../../operations/shifts/shift.model.js");
       await Shift.updateOne(
@@ -1125,7 +1144,7 @@ const withdrawCash = async (workspaceId, companyId, userId, payload) => {
 
     const branchCash = await branchCashRepository.findByBranchId(branchId, companyId, { session });
 
-    if (branchCash?.ledgerAccountId) {
+    if (branchCash?.ledgerAccountId || source === "running") {
       const { default: journalVoucherRepository } = await import(
         "../../../../journal-vouchers/repositories/journalVoucher.repository.js"
       );
@@ -1148,35 +1167,76 @@ const withdrawCash = async (workspaceId, companyId, userId, payload) => {
         "SYS-MISC-EXPENSE", "Miscellaneous Expenses", session,
       );
 
-      const voucherNumber = await voucherNumberService.generateVoucherNumber(
-        companyId, workspaceId, VOUCHER_TYPE.PAYMENT, { session },
-      );
+      const counterCashAccount = source === "running"
+        ? await resolveCounterCashClearingAccount(workspaceId, companyId, userId, session)
+        : null;
+      const creditCashAccountId = source === "running" && counterCashAccount?._id
+        ? counterCashAccount._id
+        : branchCash?.ledgerAccountId;
 
-      const defaultNarration = source === "running"
-        ? "Cash withdrawal from running cash"
-        : "Cash withdrawal from frozen reserve";
+      if (creditCashAccountId) {
+        const voucherNumber = await voucherNumberService.generateVoucherNumber(
+          companyId, workspaceId, VOUCHER_TYPE.PAYMENT, { session },
+        );
 
-      const voucher = await journalVoucherRepository.createVoucher(
-        {
-          workspaceId, companyId, voucherNumber,
-          voucherDate: new Date(), voucherType: VOUCHER_TYPE.PAYMENT,
-          narration: narration || defaultNarration,
-          totalDebit: amount, totalCredit: amount, createdBy: userId,
-        },
-        { session },
-      );
+        const defaultNarration = source === "running"
+          ? "Cash withdrawal from running cash"
+          : "Cash withdrawal from frozen reserve";
 
-      await journalLineRepository.createLines(
-        [
-          { workspaceId, companyId, voucherId: voucher._id, accountId: cashPaymentsAccount._id, debit: amount, credit: 0, narration: narration || defaultNarration },
-          { workspaceId, companyId, voucherId: voucher._id, accountId: branchCash.ledgerAccountId, debit: 0, credit: amount, narration: narration || defaultNarration },
-        ],
-        { session },
-      );
+        const voucher = await journalVoucherRepository.createVoucher(
+          {
+            workspaceId, companyId, voucherNumber,
+            voucherDate: new Date(), voucherType: VOUCHER_TYPE.PAYMENT,
+            narration: narration || defaultNarration,
+            totalDebit: amount, totalCredit: amount, createdBy: userId,
+          },
+          { session },
+        );
 
-      await journalPostingService.postJournalVoucher(
-        voucher._id, companyId, workspaceId, userId, { session },
-      );
+        await journalLineRepository.createLines(
+          [
+            { workspaceId, companyId, voucherId: voucher._id, accountId: cashPaymentsAccount._id, debit: amount, credit: 0, narration: narration || defaultNarration },
+            { workspaceId, companyId, voucherId: voucher._id, accountId: creditCashAccountId, debit: 0, credit: amount, narration: narration || defaultNarration },
+          ],
+          { session },
+        );
+
+        await journalPostingService.postJournalVoucher(
+          voucher._id, companyId, workspaceId, userId, { session },
+        );
+
+        if (source === "running" && counterCashAccount?._id) {
+          const { default: CashTransaction } = await import("../../cash-transactions/models/cashTransaction.model.js");
+          const { default: cashTransactionRepository } = await import("../../cash-transactions/repositories/cashTransaction.repository.js");
+          const { CASH_TRANSACTION_TYPE, CASH_TRANSACTION_DIRECTION, CASH_TRANSACTION_STATUS, CASH_SETTLEMENT_STATUS } = await import("../../cash-transactions/constants/cashTransaction.constant.js");
+
+          const txNo = await cashTransactionRepository.getNextTransactionNumber(companyId, workspaceId, { session });
+          await CashTransaction.create([{
+            workspaceId,
+            companyId,
+            branchId,
+            transactionNumber: txNo,
+            transactionDate: new Date(),
+            cashPartition: "running",
+            transactionType: CASH_TRANSACTION_TYPE.CASH_OUT,
+            direction: CASH_TRANSACTION_DIRECTION.DEBIT,
+            amount,
+            referenceNumber: voucherNumber,
+            narration: narration || defaultNarration,
+            counterpartyAccountId: cashPaymentsAccount._id,
+            cashLedgerAccountId: counterCashAccount._id,
+            settlementStatus: CASH_SETTLEMENT_STATUS.PENDING_DAY_CLOSE,
+            shiftId: activeShift?._id || null,
+            businessDayId: activeShift?.businessDayId || null,
+            denominations: processedDenoms,
+            journalVoucherId: voucher._id,
+            status: CASH_TRANSACTION_STATUS.POSTED,
+            postedAt: new Date(),
+            postedBy: userId,
+            createdBy: userId,
+          }], { session });
+        }
+      }
     }
 
     await session.commitTransaction();
@@ -1211,7 +1271,24 @@ const postShiftAdjustment = async (
   const branchCash = await branchCashRepository.findByBranchId(branchId, companyId, { session });
   if (!branchCash?.ledgerAccountId) return;
 
+  const counterCashAccount = await resolveCounterCashClearingAccount(
+    workspaceId, companyId, userId, session,
+  );
+  const cashClearingId = counterCashAccount?._id || branchCash.ledgerAccountId;
+
+  let shiftBusinessDayId = null;
+  if (shiftId) {
+    try {
+      const { Shift } = await import("../../../../../operations/shifts/shift.model.js");
+      const shiftDoc = await Shift.findById(shiftId).select("_id businessDayId").session(session);
+      shiftBusinessDayId = shiftDoc?.businessDayId || null;
+    } catch {
+      shiftBusinessDayId = null;
+    }
+  }
+
   let voucherId = null;
+  let cashAdjustmentAccountId = null;
   const narration = `Shift ${shiftId} Cash Adjustment: ${absAmount === 0 ? 'Denominations' : (isShortage ? 'Shortage' : 'Overage')}`;
 
   if (absAmount > 0) {
@@ -1237,6 +1314,7 @@ const postShiftAdjustment = async (
       "SYS-CASH-ADJ", "Cash Shortage/Overage", "EXPENSE", "EXPENSE",
       "SYS-MISC-EXPENSE", "Miscellaneous Expenses", session,
     );
+    cashAdjustmentAccountId = cashAdjustmentAccount._id;
 
     const voucherNumber = await voucherNumberService.generateVoucherNumber(
       companyId, workspaceId, VOUCHER_TYPE.JOURNAL, { session },
@@ -1246,16 +1324,16 @@ const postShiftAdjustment = async (
       {
         workspaceId, companyId, voucherNumber,
         voucherDate: new Date(), voucherType: VOUCHER_TYPE.JOURNAL,
+        referenceNumber: shiftId ? `SHIFT-ADJ-${shiftId}` : null,
         narration,
         totalDebit: absAmount, totalCredit: absAmount, createdBy: userId,
       },
       { session },
     );
 
-    // If shortage (difference < 0): Debit Adjustment Expense, Credit Branch Cash (decreasing cash)
-    // If overage (difference > 0): Debit Branch Cash (increasing cash), Credit Adjustment Expense (decreasing expense / income)
-    const debitAccountId = isShortage ? cashAdjustmentAccount._id : branchCash.ledgerAccountId;
-    const creditAccountId = isShortage ? branchCash.ledgerAccountId : cashAdjustmentAccount._id;
+    // Route shift cash adjustment through SYS-COUNTER-CASH (swept into BCASH at Day Close)
+    const debitAccountId = isShortage ? cashAdjustmentAccount._id : cashClearingId;
+    const creditAccountId = isShortage ? cashClearingId : cashAdjustmentAccount._id;
 
     await journalLineRepository.createLines(
       [
@@ -1271,9 +1349,9 @@ const postShiftAdjustment = async (
     voucherId = voucher._id;
   }
   
-  // Also create a CashTransaction record
+  // Also create a CashTransaction record marked PENDING_DAY_CLOSE
   const { default: CashTransaction } = await import("../../cash-transactions/models/cashTransaction.model.js");
-  const { CASH_TRANSACTION_TYPE, CASH_TRANSACTION_DIRECTION, CASH_TRANSACTION_STATUS } = await import("../../cash-transactions/constants/cashTransaction.constant.js");
+  const { CASH_TRANSACTION_TYPE, CASH_TRANSACTION_DIRECTION, CASH_TRANSACTION_STATUS, CASH_SETTLEMENT_STATUS } = await import("../../cash-transactions/constants/cashTransaction.constant.js");
 
   await CashTransaction.create([{
     workspaceId,
@@ -1285,7 +1363,13 @@ const postShiftAdjustment = async (
     transactionType: CASH_TRANSACTION_TYPE.ADJUSTMENT,
     direction: isShortage ? CASH_TRANSACTION_DIRECTION.DEBIT : CASH_TRANSACTION_DIRECTION.CREDIT,
     amount: absAmount,
+    referenceNumber: shiftId ? `SHIFT-ADJ-${shiftId}` : null,
     narration,
+    counterpartyAccountId: cashAdjustmentAccountId,
+    cashLedgerAccountId: cashClearingId,
+    settlementStatus: CASH_SETTLEMENT_STATUS.PENDING_DAY_CLOSE,
+    shiftId: shiftId || null,
+    businessDayId: shiftBusinessDayId,
     status: CASH_TRANSACTION_STATUS.POSTED,
     journalVoucherId: voucherId,
     createdBy: userId,

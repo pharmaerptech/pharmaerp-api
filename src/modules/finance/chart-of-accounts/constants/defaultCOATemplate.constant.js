@@ -1,14 +1,25 @@
 export const DEFAULT_GROUPS = [
   {
-    groupCode: "CASH_BANK",
-    groupName: "Cash & Bank Accounts",
-    nature: "ASSET",
-  },
-  {
     groupCode: "BANK_ACCOUNTS",
     groupName: "Bank Accounts",
     nature: "ASSET",
-    parentGroupCode: "CASH_BANK",
+  },
+  {
+    groupCode: "SUNDRY_DEBTORS",
+    groupName: "Sundry Debtors",
+    nature: "ASSET",
+  },
+  {
+    groupCode: "SUNDRY_DEBTORS_B2C",
+    groupName: "Sundry Debtors - B2C",
+    nature: "ASSET",
+    parentGroupCode: "SUNDRY_DEBTORS",
+  },
+  {
+    groupCode: "SUNDRY_DEBTORS_B2B",
+    groupName: "Sundry Debtors - B2B",
+    nature: "ASSET",
+    parentGroupCode: "SUNDRY_DEBTORS",
   },
   { groupCode: "CURRENT_ASSETS", groupName: "Current Assets", nature: "ASSET" },
   { groupCode: "FIXED_ASSETS", groupName: "Fixed Assets", nature: "ASSET" },
@@ -41,22 +52,6 @@ export const DEFAULT_GROUPS = [
 ];
 
 export const DEFAULT_ACCOUNTS = [
-  // Cash & Bank
-  {
-    accountCode: "PETTY-CASH",
-    accountName: "Petty Cash",
-    groupCode: "CASH_BANK",
-    category: "CASH",
-    openingBalanceType: "dr",
-  },
-  {
-    accountCode: "COUNTER-CASH",
-    accountName: "Counter Cash",
-    groupCode: "CASH_BANK",
-    category: "CASH",
-    openingBalanceType: "dr",
-  },
-
   // Current Assets
   {
     accountCode: "ACCOUNTS-RECEIVABLE",
@@ -67,7 +62,7 @@ export const DEFAULT_ACCOUNTS = [
   },
   {
     accountCode: "INVENTORY-STOCK",
-    accountName: "Inventory Stock",
+    accountName: "Medicine Stock",
     groupCode: "CURRENT_ASSETS",
     category: "INVENTORY",
     openingBalanceType: "dr",
@@ -149,6 +144,13 @@ export const DEFAULT_ACCOUNTS = [
     groupCode: "OPERATING_REVENUE",
     category: "SALES",
     openingBalanceType: "cr",
+  },
+  {
+    accountCode: "SALES-RETURNS",
+    accountName: "Sales Returns",
+    groupCode: "OPERATING_REVENUE",
+    category: "SALES",
+    openingBalanceType: "dr",
   },
   {
     accountCode: "SALES-DISCOUNT",

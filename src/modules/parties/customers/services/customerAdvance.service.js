@@ -5,6 +5,7 @@ import CustomerAdvanceTransaction from "../models/customerAdvanceTransaction.mod
 import CustomerCreditTransaction from "../models/customerCreditTransaction.model.js";
 import SalesInvoice from "../../../sales/invoices/models/invoice.model.js";
 import {
+  CUSTOMER_TYPE,
   CUSTOMER_TRANSACTION_TYPE,
   CREDIT_STATUS,
 } from "../constants/customer.constant.js";
@@ -20,7 +21,30 @@ import PaymentQr from "../../../finance/treasury/payment-qr/models/paymentQr.mod
 import { Shift } from "../../../operations/shifts/shift.model.js";
 import branchCashService from "../../../finance/treasury/cash-management/branch-cash/services/branchCash.service.js";
 import branchCashRepository from "../../../finance/treasury/cash-management/branch-cash/repositories/branchCash.repository.js";
-import { getUpiClearingAccount } from "../../../finance/treasury/shared/findOrCreateSystemAccount.js";
+import {
+  getUpiClearingAccount,
+  getCounterCashClearingAccount,
+} from "../../../finance/treasury/shared/findOrCreateSystemAccount.js";
+
+/**
+ * Resolves the active cash account for cash receipts/settlements without requiring legacy PETTY-CASH.
+ */
+const resolveFallbackCashAccount = async (workspaceId, companyId, userId, session = null) => {
+  const cashAccountsRes = await accountRepository.getAccounts(
+    workspaceId,
+    companyId,
+    { accountCategory: "CASH" },
+  );
+  const cashAccounts = cashAccountsRes?.accounts || [];
+  const preferred =
+    cashAccounts.find((a) => String(a.accountCode || "").startsWith("BCASH-")) ||
+    cashAccounts.find((a) => a.accountCode === "SYS-COUNTER-CASH") ||
+    cashAccounts.find((a) => String(a.accountName || "").toLowerCase().includes("cash")) ||
+    cashAccounts[0];
+
+  if (preferred) return preferred;
+  return getCounterCashClearingAccount(workspaceId, companyId, userId, session);
+};
 
 const STANDARD_DENOMINATIONS = [500, 200, 100, 50, 20, 10, 5, 2, 1];
 
@@ -154,6 +178,68 @@ export const ensureCustomerAdvanceAccount = async (
 
 /**
  * Ensures a Customer has an associated Ledger Account under SUNDRY_DEBTORS.
+/**
+ * Ensures the Sundry Debtors root group and the type-specific child group
+ * (`SUNDRY_DEBTORS_B2C` or `SUNDRY_DEBTORS_B2B`) exist, returning the child group.
+ */
+export const ensureCustomerDebtorsGroup = async (
+  workspaceId,
+  companyId,
+  customerType = CUSTOMER_TYPE.B2C,
+  userId = null,
+  session = null,
+) => {
+  let sundryDebtorsGroup = await accountGroupRepository.findGroupByCode(
+    companyId,
+    "SUNDRY_DEBTORS",
+    { session },
+  );
+  if (!sundryDebtorsGroup) {
+    sundryDebtorsGroup = await accountGroupRepository.createGroup(
+      {
+        workspaceId,
+        companyId,
+        groupCode: "SUNDRY_DEBTORS",
+        groupName: "Sundry Debtors",
+        nature: "ASSET",
+        parentGroupId: null,
+        isSystemGroup: true,
+        createdBy: userId,
+      },
+      { session },
+    );
+  }
+
+  const isB2B = String(customerType || "").toUpperCase() === CUSTOMER_TYPE.B2B;
+  const subGroupCode = isB2B ? "SUNDRY_DEBTORS_B2B" : "SUNDRY_DEBTORS_B2C";
+  const subGroupName = isB2B ? "Sundry Debtors - B2B" : "Sundry Debtors - B2C";
+
+  let targetSubGroup = await accountGroupRepository.findGroupByCode(
+    companyId,
+    subGroupCode,
+    { session },
+  );
+  if (!targetSubGroup) {
+    targetSubGroup = await accountGroupRepository.createGroup(
+      {
+        workspaceId,
+        companyId,
+        groupCode: subGroupCode,
+        groupName: subGroupName,
+        nature: "ASSET",
+        parentGroupId: sundryDebtorsGroup._id,
+        isSystemGroup: true,
+        createdBy: userId,
+      },
+      { session },
+    );
+  }
+
+  return targetSubGroup;
+};
+
+/**
+ * Ensures a Customer has an associated Ledger Account under SUNDRY_DEBTORS_B2C or SUNDRY_DEBTORS_B2B.
  * If not already linked, dynamically creates and links one.
  */
 export const ensureCustomerLedgerAccount = async (
@@ -173,60 +259,24 @@ export const ensureCustomerLedgerAccount = async (
     if (existing) return existing;
   }
 
-  // Find or create CURRENT_ASSETS group
-  let currentAssetsGroup = await accountGroupRepository.findGroupByCode(
+  const targetDebtorsGroup = await ensureCustomerDebtorsGroup(
+    workspaceId,
     companyId,
-    "CURRENT_ASSETS",
-    { session },
+    customer?.customerType,
+    userId,
+    session,
   );
-  if (!currentAssetsGroup) {
-    currentAssetsGroup = await accountGroupRepository.createGroup(
-      {
-        workspaceId,
-        companyId,
-        groupCode: "CURRENT_ASSETS",
-        groupName: "Current Assets",
-        nature: "ASSET",
-        parentGroupId: null,
-        isSystemGroup: true,
-        createdBy: userId,
-      },
-      { session },
-    );
-  }
-
-  // Find or create SUNDRY_DEBTORS group
-  let sundryDebtorsGroup = await accountGroupRepository.findGroupByCode(
-    companyId,
-    "SUNDRY_DEBTORS",
-    { session },
-  );
-  if (!sundryDebtorsGroup) {
-    sundryDebtorsGroup = await accountGroupRepository.createGroup(
-      {
-        workspaceId,
-        companyId,
-        groupCode: "SUNDRY_DEBTORS",
-        groupName: "Sundry Debtors",
-        nature: "ASSET",
-        parentGroupId: currentAssetsGroup._id,
-        isSystemGroup: true,
-        createdBy: userId,
-      },
-      { session },
-    );
-  }
 
   const accCode = customer.customerCode
     ? `CUST-${customer.customerCode}`
-    : `CUST-${Date.now()}`;
+    : `CUST-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
   const ledgerAccount = await accountRepository.createAccount(
     {
       workspaceId,
       companyId,
       accountCode: accCode,
       accountName: `${customer.name} - Customer`,
-      accountGroupId: sundryDebtorsGroup._id,
+      accountGroupId: targetDebtorsGroup._id,
       accountNature: "ASSET",
       accountCategory: "CUSTOMER",
       openingBalance: customer.openingBalance || 0,
@@ -469,21 +519,12 @@ export const receiveCustomerAdvance = async (
     const isUpi = String(paymentMethod).toLowerCase() === "upi";
 
     if (isCash) {
-      // Find Petty Cash Account
-      const cashAccountsRes = await accountRepository.getAccounts(
+      const cashAccount = await resolveFallbackCashAccount(
         workspaceId,
         companyId,
-        {
-          accountCategory: "CASH",
-        },
+        userId,
+        session,
       );
-      const cashAccounts = cashAccountsRes?.accounts || [];
-      const cashAccount =
-        cashAccounts.find((a) => a.accountCode === "PETTY-CASH") ||
-        cashAccounts.find((a) =>
-          String(a.accountName).toLowerCase().includes("cash"),
-        ) ||
-        cashAccounts[0];
 
       if (!cashAccount) {
         throw new ApiError(
@@ -595,8 +636,14 @@ export const receiveCustomerAdvance = async (
         }
       }
 
-      // If treasury didn't post JV, create and post JV directly
+      // If treasury didn't post JV, create and post JV directly through SYS-COUNTER-CASH
       if (!journalVoucher) {
+        const counterCashAcc = await getCounterCashClearingAccount(
+          workspaceId,
+          companyId,
+          userId,
+          session,
+        );
         const jvPayload = {
           voucherNumber,
           voucherDate: date ? new Date(date) : new Date(),
@@ -608,7 +655,7 @@ export const receiveCustomerAdvance = async (
           status: "POSTED",
           lines: [
             {
-              accountId: cashAccount._id,
+              accountId: counterCashAcc?._id || cashAccount._id,
               debit: parsedAmount,
               credit: 0,
               narration: `Cash Received from ${customer.name} (Advance)`,
@@ -932,7 +979,13 @@ export const settleCustomerCredit = async (
     }
 
     if (!customer.ledgerAccountId) {
-      throw new ApiError(400, "Customer does not have a linked ledger account");
+      await ensureCustomerLedgerAccount(
+        customer,
+        workspaceId,
+        companyId,
+        userId,
+        session,
+      );
     }
 
     const totalSettlementAmount = settlements.reduce(
@@ -1132,18 +1185,12 @@ export const settleCustomerCredit = async (
       );
       advanceTx = advTxDoc;
     } else if (paymentMethod === "Cash") {
-      const cashAccountsRes = await accountRepository.getAccounts(
+      const cashAccount = await resolveFallbackCashAccount(
         workspaceId,
         companyId,
-        { accountCategory: "CASH" },
+        userId,
+        session,
       );
-      const cashAccounts = cashAccountsRes?.accounts || [];
-      const cashAccount =
-        cashAccounts.find((a) => a.accountCode === "PETTY-CASH") ||
-        cashAccounts.find((a) =>
-          String(a.accountName).toLowerCase().includes("cash"),
-        ) ||
-        cashAccounts[0];
 
       if (!cashAccount) {
         throw new ApiError(
@@ -1259,6 +1306,12 @@ export const settleCustomerCredit = async (
       }
 
       if (!journalVoucher) {
+        const counterCashAcc = await getCounterCashClearingAccount(
+          workspaceId,
+          companyId,
+          userId,
+          session,
+        );
         const jvPayload = {
           voucherNumber,
           voucherDate: date ? new Date(date) : new Date(),
@@ -1270,7 +1323,7 @@ export const settleCustomerCredit = async (
           status: "POSTED",
           lines: [
             {
-              accountId: cashAccount._id,
+              accountId: counterCashAcc?._id || cashAccount._id,
               debit: totalSettlementAmount,
               credit: 0,
               narration: `Cash Received for Credit Settlement from ${customer.name}`,
@@ -1912,6 +1965,8 @@ export const getCustomerStatement = async (
       _id: customer._id,
       name: customer.name,
       customerCode: customer.customerCode,
+      customerType: customer.customerType,
+      customerCategory: customer.customerCategory,
       mobile: customer.mobile,
       email: customer.email,
       billingAddress: customer.billingAddress,
@@ -1932,6 +1987,7 @@ export const getCustomerStatement = async (
 
 export default {
   ensureCustomerAdvanceAccount,
+  ensureCustomerDebtorsGroup,
   ensureCustomerLedgerAccount,
   getAdvanceBalance,
   receiveCustomerAdvance,

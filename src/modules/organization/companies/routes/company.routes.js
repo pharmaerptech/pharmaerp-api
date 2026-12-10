@@ -2,9 +2,11 @@ import { Router } from "express";
 
 import authMiddleware from "../../../../middlewares/auth.middleware.js";
 import workspaceContextMiddleware from "../../../../middlewares/workspaceContext.middleware.js";
+import permissionMiddleware from "../../../../middlewares/permission.middleware.js";
 import workAccessMiddleware, {
   requireWorkAccess,
 } from "../../../../middlewares/workAccess.middleware.js";
+import { PERMISSIONS } from "../../../core/access-control/constants/permission.constant.js";
 
 import validate from "../../../../middlewares/validate.middleware.js";
 
@@ -29,7 +31,8 @@ router.use(workspaceContextMiddleware);
 
 router.post(
   "/",
-  requireWorkAccess({ minLevel: "workspace", modes: ["operation"] }),
+  requireWorkAccess({ minLevel: "business" }),
+  permissionMiddleware(PERMISSIONS.COMPANY_CREATE),
   validate(createCompanySchema),
   createCompany,
 );
@@ -39,32 +42,36 @@ router.get("/", workAccessMiddleware({ allowBootDiscovery: true }), getWorkspace
 
 router.get(
   "/:companyId/members",
-  requireWorkAccess({ minLevel: "company", modes: ["view", "operation"] }),
+  requireWorkAccess({ minLevel: "business" }),
+  permissionMiddleware([PERMISSIONS.COMPANY_VIEW, PERMISSIONS.WORKSPACE_MEMBER_VIEW]),
   getCompanyMembers,
 );
 router.get(
   "/:companyId/employees",
-  requireWorkAccess({ minLevel: "company", modes: ["view", "operation"] }),
+  requireWorkAccess({ minLevel: "business" }),
+  permissionMiddleware([PERMISSIONS.COMPANY_VIEW, PERMISSIONS.WORKSPACE_MEMBER_VIEW]),
   getCompanyMembers,
 );
 
-// Single company lookup is allowed down to branch level for branch headers/context
+// Single company lookup is allowed down to store level for branch headers/context
 router.get(
   "/:companyId",
-  requireWorkAccess({ minLevel: "branch", modes: ["view", "operation"] }),
+  requireWorkAccess({ minLevel: "store" }),
   getCompanyById,
 );
 
 router.patch(
   "/:companyId",
-  requireWorkAccess({ minLevel: "company", modes: ["operation"] }),
+  requireWorkAccess({ minLevel: "business" }),
+  permissionMiddleware(PERMISSIONS.COMPANY_UPDATE),
   validate(updateCompanySchema),
   updateCompany,
 );
 
 router.delete(
   "/:companyId",
-  requireWorkAccess({ minLevel: "workspace", modes: ["operation"] }),
+  requireWorkAccess({ minLevel: "business" }),
+  permissionMiddleware(PERMISSIONS.COMPANY_DELETE),
   deleteCompany,
 );
 

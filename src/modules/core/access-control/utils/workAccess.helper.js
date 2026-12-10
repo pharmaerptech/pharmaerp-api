@@ -4,77 +4,56 @@ import { SYSTEM_ROLES } from "../constants/role.constant.js";
 import {
   ALL_PERMISSIONS,
   DEFAULT_ROLE_WORK_ACCESS,
+  LEGACY_WORK_ACCESS_PERMISSIONS,
   PERMISSIONS,
   WORK_LEVEL_PERMISSIONS,
-  WORK_MODE_PERMISSIONS,
 } from "../constants/permission.constant.js";
 
-export const WORK_MODES = Object.freeze({
-  VIEW: "view",
-  OPERATION: "operation",
-});
-
-export const VALID_WORK_MODES = Object.freeze([
-  WORK_MODES.VIEW,
-  WORK_MODES.OPERATION,
-]);
-
 export const WORK_LEVELS = Object.freeze({
-  WORKSPACE: "workspace",
-  COMPANY: "company",
-  BRANCH: "branch",
+  BUSINESS: "business",
+  STORE: "store",
 });
 
 export const WORK_LEVEL_RANK = Object.freeze({
-  [WORK_LEVELS.BRANCH]: 1,
-  [WORK_LEVELS.COMPANY]: 2,
-  [WORK_LEVELS.WORKSPACE]: 3,
+  [WORK_LEVELS.STORE]: 1,
+  [WORK_LEVELS.BUSINESS]: 2,
 });
 
-export const WORK_MODE_TO_PERMISSION = Object.freeze({
-  [WORK_MODES.VIEW]: PERMISSIONS.WORK_MODE_VIEW,
-  [WORK_MODES.OPERATION]: PERMISSIONS.WORK_MODE_OPERATION,
-});
-
-export const PERMISSION_TO_WORK_MODE = Object.freeze({
-  [PERMISSIONS.WORK_MODE_VIEW]: WORK_MODES.VIEW,
-  [PERMISSIONS.WORK_MODE_OPERATION]: WORK_MODES.OPERATION,
+const LEGACY_LEVEL_ALIASES = Object.freeze({
+  workspace: WORK_LEVELS.BUSINESS,
+  company: WORK_LEVELS.BUSINESS,
+  business: WORK_LEVELS.BUSINESS,
+  branch: WORK_LEVELS.STORE,
+  store: WORK_LEVELS.STORE,
 });
 
 export const WORK_LEVEL_TO_PERMISSION = Object.freeze({
-  [WORK_LEVELS.WORKSPACE]: PERMISSIONS.WORK_LEVEL_WORKSPACE,
-  [WORK_LEVELS.COMPANY]: PERMISSIONS.WORK_LEVEL_COMPANY,
-  [WORK_LEVELS.BRANCH]: PERMISSIONS.WORK_LEVEL_BRANCH,
+  [WORK_LEVELS.BUSINESS]: PERMISSIONS.WORK_LEVEL_BUSINESS,
+  [WORK_LEVELS.STORE]: PERMISSIONS.WORK_LEVEL_STORE,
 });
 
 export const PERMISSION_TO_WORK_LEVEL = Object.freeze({
-  [PERMISSIONS.WORK_LEVEL_WORKSPACE]: WORK_LEVELS.WORKSPACE,
-  [PERMISSIONS.WORK_LEVEL_COMPANY]: WORK_LEVELS.COMPANY,
-  [PERMISSIONS.WORK_LEVEL_BRANCH]: WORK_LEVELS.BRANCH,
+  [PERMISSIONS.WORK_LEVEL_BUSINESS]: WORK_LEVELS.BUSINESS,
+  [PERMISSIONS.WORK_LEVEL_STORE]: WORK_LEVELS.STORE,
+  "work-level:workspace": WORK_LEVELS.BUSINESS,
+  "work-level:company": WORK_LEVELS.BUSINESS,
+  "work-level:branch": WORK_LEVELS.STORE,
 });
 
 const ALL_PERMISSION_SET = new Set(ALL_PERMISSIONS);
 const WORK_ACCESS_PERMISSION_SET = new Set([
-  ...WORK_MODE_PERMISSIONS,
   ...WORK_LEVEL_PERMISSIONS,
+  ...LEGACY_WORK_ACCESS_PERMISSIONS,
 ]);
 
-const WORKSPACE_SCOPED_MODULES = new Set([
+const BUSINESS_SCOPED_MODULES = new Set([
   "workspace",
   "role",
   "member-access",
   "subscription",
-  "marketplace-store",
-  "marketplace-product",
-  "marketplace-pricing",
-]);
-
-const COMPANY_SCOPED_MODULES = new Set([
   "company",
   "branch",
   "workspace-member",
-  "purchase",
-  "purchase-return",
   "supplier",
   "account-group",
   "account",
@@ -83,7 +62,6 @@ const COMPANY_SCOPED_MODULES = new Set([
   "financial-period",
   "journal-voucher",
   "ledger",
-  "report",
   "expense",
   "payment",
   "bank-account",
@@ -92,30 +70,14 @@ const COMPANY_SCOPED_MODULES = new Set([
   "cheque",
 ]);
 
-export const isValidWorkMode = (mode) =>
-  mode === WORK_MODES.VIEW || mode === WORK_MODES.OPERATION;
-
-export const isValidWorkLevel = (level) =>
-  Object.prototype.hasOwnProperty.call(WORK_LEVEL_RANK, level);
-
-export const normalizeWorkModes = (workModes = []) => {
-  const raw = Array.isArray(workModes)
-    ? workModes
-    : workModes
-      ? [workModes]
-      : [];
-  const normalizedSet = new Set(
-    raw
-      .map((item) => String(item || "").trim().toLowerCase())
-      .filter(isValidWorkMode),
-  );
-  // Keep deterministic canonical order
-  return VALID_WORK_MODES.filter((mode) => normalizedSet.has(mode));
+export const isValidWorkLevel = (level) => {
+  const clean = String(level || "").trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(LEGACY_LEVEL_ALIASES, clean);
 };
 
 export const normalizeWorkLevel = (level) => {
   const normalized = String(level || "").trim().toLowerCase();
-  return isValidWorkLevel(normalized) ? normalized : null;
+  return LEGACY_LEVEL_ALIASES[normalized] || null;
 };
 
 export const getHighestWorkLevel = (levels = []) => {
@@ -140,11 +102,9 @@ export const expandWorkLevelHierarchy = (highestLevel) => {
   const level = normalizeWorkLevel(highestLevel);
   if (!level) return [];
   const rank = WORK_LEVEL_RANK[level];
-  return [
-    WORK_LEVELS.WORKSPACE,
-    WORK_LEVELS.COMPANY,
-    WORK_LEVELS.BRANCH,
-  ].filter((candidate) => WORK_LEVEL_RANK[candidate] <= rank);
+  return [WORK_LEVELS.BUSINESS, WORK_LEVELS.STORE].filter(
+    (candidate) => WORK_LEVEL_RANK[candidate] <= rank,
+  );
 };
 
 export const sanitizePermissions = (permissions = []) => {
@@ -155,7 +115,10 @@ export const sanitizePermissions = (permissions = []) => {
   for (const entry of list) {
     if (typeof entry !== "string") continue;
     const clean = entry.trim();
-    if (!clean || !ALL_PERMISSION_SET.has(clean) || seen.has(clean)) continue;
+    if (!clean) continue;
+    const isValid =
+      ALL_PERMISSION_SET.has(clean) || WORK_ACCESS_PERMISSION_SET.has(clean);
+    if (!isValid || seen.has(clean)) continue;
     seen.add(clean);
     result.push(clean);
   }
@@ -167,17 +130,6 @@ export const stripWorkAccessPermissions = (permissions = []) =>
   sanitizePermissions(permissions).filter(
     (permission) => !WORK_ACCESS_PERMISSION_SET.has(permission),
   );
-
-export const extractWorkModesFromPermissions = (permissions = []) => {
-  const rawSet = new Set(
-    Array.isArray(permissions)
-      ? permissions.filter((item) => typeof item === "string")
-      : [],
-  );
-  return VALID_WORK_MODES.filter(
-    (mode) => rawSet.has(WORK_MODE_TO_PERMISSION[mode]),
-  );
-};
 
 export const extractWorkLevelFromPermissions = (permissions = []) => {
   const foundLevels = [];
@@ -198,42 +150,28 @@ export const inferLegacyCustomRoleWorkAccess = (
   const code = String(roleCode || "").trim().toLowerCase();
   if (code && DEFAULT_ROLE_WORK_ACCESS[code]) {
     return {
-      workModes: [...DEFAULT_ROLE_WORK_ACCESS[code].workModes],
       workLevel: DEFAULT_ROLE_WORK_ACCESS[code].workLevel,
     };
   }
 
-  const clean = sanitizePermissions(permissions);
-  let inferredLevel = WORK_LEVELS.BRANCH;
-  let hasWritePermission = false;
+  const clean = stripWorkAccessPermissions(permissions);
+  let inferredLevel = WORK_LEVELS.STORE;
 
   for (const perm of clean) {
-    const [mod, action] = perm.split(":");
-    if (WORKSPACE_SCOPED_MODULES.has(mod)) {
-      inferredLevel = WORK_LEVELS.WORKSPACE;
-    } else if (
-      COMPANY_SCOPED_MODULES.has(mod) &&
-      WORK_LEVEL_RANK[inferredLevel] < WORK_LEVEL_RANK[WORK_LEVELS.COMPANY]
-    ) {
-      inferredLevel = WORK_LEVELS.COMPANY;
-    }
-
-    if (["create", "update", "delete", "post"].includes(action)) {
-      hasWritePermission = true;
+    const [mod] = perm.split(":");
+    if (BUSINESS_SCOPED_MODULES.has(mod)) {
+      inferredLevel = WORK_LEVELS.BUSINESS;
+      break;
     }
   }
 
   return {
-    workModes: hasWritePermission
-      ? [WORK_MODES.VIEW, WORK_MODES.OPERATION]
-      : [WORK_MODES.VIEW],
     workLevel: inferredLevel,
   };
 };
 
 export const normalizeRoleWorkAccess = ({
   permissions = [],
-  workModes,
   workLevel,
   roleCode = null,
   useLegacyInference = false,
@@ -243,22 +181,16 @@ export const normalizeRoleWorkAccess = ({
   if (normalizedCode === SYSTEM_ROLES.OWNER) {
     const base = stripWorkAccessPermissions(permissions);
     const syncedPermissions = [
-      WORK_MODE_TO_PERMISSION[WORK_MODES.VIEW],
-      WORK_MODE_TO_PERMISSION[WORK_MODES.OPERATION],
-      WORK_LEVEL_TO_PERMISSION[WORK_LEVELS.WORKSPACE],
+      WORK_LEVEL_TO_PERMISSION[WORK_LEVELS.BUSINESS],
       ...base,
     ];
     return {
-      workModes: [WORK_MODES.VIEW, WORK_MODES.OPERATION],
-      workLevel: WORK_LEVELS.WORKSPACE,
+      workLevel: WORK_LEVELS.BUSINESS,
       syncedPermissions,
     };
   }
 
-  const explicitModes = normalizeWorkModes(workModes);
   const explicitLevel = normalizeWorkLevel(workLevel);
-
-  const permModes = extractWorkModesFromPermissions(permissions);
   const permLevel = extractWorkLevelFromPermissions(permissions);
 
   const systemDefault =
@@ -270,19 +202,6 @@ export const normalizeRoleWorkAccess = ({
     ? inferLegacyCustomRoleWorkAccess(permissions, normalizedCode)
     : null;
 
-  let resolvedModes = explicitModes;
-  if (resolvedModes.length === 0) {
-    if (permModes.length > 0) {
-      resolvedModes = permModes;
-    } else if (systemDefault) {
-      resolvedModes = [...systemDefault.workModes];
-    } else if (legacyFallback) {
-      resolvedModes = [...legacyFallback.workModes];
-    } else {
-      resolvedModes = [WORK_MODES.VIEW];
-    }
-  }
-
   let resolvedLevel = explicitLevel || permLevel;
   if (!resolvedLevel) {
     if (systemDefault) {
@@ -290,22 +209,16 @@ export const normalizeRoleWorkAccess = ({
     } else if (legacyFallback) {
       resolvedLevel = legacyFallback.workLevel;
     } else {
-      resolvedLevel = WORK_LEVELS.BRANCH;
+      resolvedLevel = WORK_LEVELS.STORE;
     }
   }
 
-  const workAccessPermissions = [
-    ...resolvedModes.map((mode) => WORK_MODE_TO_PERMISSION[mode]),
-    WORK_LEVEL_TO_PERMISSION[resolvedLevel],
-  ];
-
   const basePermissions = stripWorkAccessPermissions(permissions);
   const syncedPermissions = Array.from(
-    new Set([...workAccessPermissions, ...basePermissions]),
+    new Set([WORK_LEVEL_TO_PERMISSION[resolvedLevel], ...basePermissions]),
   );
 
   return {
-    workModes: resolvedModes,
     workLevel: resolvedLevel,
     syncedPermissions,
   };
@@ -320,11 +233,9 @@ export const resolveEffectiveWorkAccess = ({
 
   if (isOwner || roleCode === SYSTEM_ROLES.OWNER) {
     return {
-      allowedWorkModes: [WORK_MODES.VIEW, WORK_MODES.OPERATION],
-      highestWorkLevel: WORK_LEVELS.WORKSPACE,
-      allowedWorkLevels: expandWorkLevelHierarchy(WORK_LEVELS.WORKSPACE),
-      defaultWorkMode: WORK_MODES.VIEW,
-      defaultWorkLevel: WORK_LEVELS.WORKSPACE,
+      highestWorkLevel: WORK_LEVELS.BUSINESS,
+      allowedWorkLevels: expandWorkLevelHierarchy(WORK_LEVELS.BUSINESS),
+      defaultWorkLevel: WORK_LEVELS.BUSINESS,
       isOwner: true,
     };
   }
@@ -336,19 +247,10 @@ export const resolveEffectiveWorkAccess = ({
         ? permissions
         : [];
 
-  const explicitModes = normalizeWorkModes(role?.workModes);
-  const permModes = extractWorkModesFromPermissions(effectivePermissions);
   const systemDefault =
     roleCode && DEFAULT_ROLE_WORK_ACCESS[roleCode]
       ? DEFAULT_ROLE_WORK_ACCESS[roleCode]
       : null;
-
-  let allowedWorkModes = explicitModes.length > 0 ? explicitModes : permModes;
-  if (allowedWorkModes.length === 0) {
-    allowedWorkModes = systemDefault
-      ? [...systemDefault.workModes]
-      : [WORK_MODES.VIEW];
-  }
 
   const explicitLevel = normalizeWorkLevel(role?.workLevel);
   const permLevel = extractWorkLevelFromPermissions(effectivePermissions);
@@ -356,35 +258,16 @@ export const resolveEffectiveWorkAccess = ({
     explicitLevel ||
     permLevel ||
     systemDefault?.workLevel ||
-    WORK_LEVELS.BRANCH;
+    WORK_LEVELS.STORE;
 
   const allowedWorkLevels = expandWorkLevelHierarchy(highestWorkLevel);
-  const defaultWorkMode = allowedWorkModes.includes(WORK_MODES.VIEW)
-    ? WORK_MODES.VIEW
-    : allowedWorkModes[0] || WORK_MODES.VIEW;
 
   return {
-    allowedWorkModes,
     highestWorkLevel,
     allowedWorkLevels,
-    defaultWorkMode,
     defaultWorkLevel: highestWorkLevel,
     isOwner: false,
   };
-};
-
-export const isWorkModeAllowed = (workAccess, requiredModes) => {
-  const allowedModes = normalizeWorkModes(workAccess?.allowedWorkModes);
-  if (!requiredModes || (Array.isArray(requiredModes) && requiredModes.length === 0)) {
-    return allowedModes.length > 0;
-  }
-
-  const requiredList = normalizeWorkModes(requiredModes);
-  if (requiredList.length === 0) {
-    return allowedModes.length > 0;
-  }
-
-  return requiredList.some((mode) => allowedModes.includes(mode));
 };
 
 export const isWorkLevelAllowed = (workAccess, minLevel) => {
@@ -398,19 +281,17 @@ export const isWorkLevelAllowed = (workAccess, minLevel) => {
 export const isRequestedWorkContextCompatible = ({
   workAccess,
   requestedLevel = null,
-  requestedMode = null,
   minLevel = null,
-  allowedRouteModes = null,
   strictActiveLevel = false,
 } = {}) => {
   const levelDeniedResult = { allowed: false, reason: "WORK_LEVEL_DENIED" };
-  const modeDeniedResult = { allowed: false, reason: "WORK_MODE_DENIED" };
 
   if (workAccess?.isOwner) {
     return { allowed: true, reason: null };
   }
 
-  if (minLevel && !isWorkLevelAllowed(workAccess, minLevel)) {
+  const normalizedMin = normalizeWorkLevel(minLevel);
+  if (normalizedMin && !isWorkLevelAllowed(workAccess, normalizedMin)) {
     return levelDeniedResult;
   }
 
@@ -424,33 +305,10 @@ export const isRequestedWorkContextCompatible = ({
     }
     if (
       strictActiveLevel &&
-      minLevel &&
-      WORK_LEVEL_RANK[cleanReqLevel] < WORK_LEVEL_RANK[minLevel]
+      normalizedMin &&
+      WORK_LEVEL_RANK[cleanReqLevel] < WORK_LEVEL_RANK[normalizedMin]
     ) {
       return levelDeniedResult;
-    }
-  }
-
-  if (allowedRouteModes && !isWorkModeAllowed(workAccess, allowedRouteModes)) {
-    return modeDeniedResult;
-  }
-
-  if (requestedMode) {
-    const cleanReqMode = String(requestedMode).trim().toLowerCase();
-    if (!isValidWorkMode(cleanReqMode)) {
-      return modeDeniedResult;
-    }
-    if (!workAccess?.allowedWorkModes?.includes(cleanReqMode)) {
-      return modeDeniedResult;
-    }
-    if (allowedRouteModes) {
-      const normalizedRouteModes = normalizeWorkModes(allowedRouteModes);
-      if (
-        normalizedRouteModes.length > 0 &&
-        !normalizedRouteModes.includes(cleanReqMode)
-      ) {
-        return modeDeniedResult;
-      }
     }
   }
 
@@ -461,8 +319,7 @@ export const canActorManageRoleSpec = ({
   actorIsOwner = false,
   actorWorkAccess,
   actorPermissions = [],
-  targetWorkModes = [],
-  targetWorkLevel = WORK_LEVELS.BRANCH,
+  targetWorkLevel = WORK_LEVELS.STORE,
   targetPermissions = [],
   targetRoleCode = null,
 }) => {
@@ -479,23 +336,14 @@ export const canActorManageRoleSpec = ({
   }
 
   const normalizedTargetLevel = normalizeWorkLevel(targetWorkLevel);
-  const actorRank = WORK_LEVEL_RANK[actorWorkAccess?.highestWorkLevel] || 0;
+  const actorRank =
+    WORK_LEVEL_RANK[normalizeWorkLevel(actorWorkAccess?.highestWorkLevel)] || 0;
   const targetRank = WORK_LEVEL_RANK[normalizedTargetLevel] || 0;
 
   if (targetRank > actorRank) {
     return {
       allowed: false,
       message: `You cannot grant "${normalizedTargetLevel}" level access higher than your own "${actorWorkAccess?.highestWorkLevel}" level`,
-    };
-  }
-
-  const normalizedTargetModes = normalizeWorkModes(targetWorkModes);
-  const actorModes = new Set(actorWorkAccess?.allowedWorkModes || []);
-  const disallowedModes = normalizedTargetModes.filter((m) => !actorModes.has(m));
-  if (disallowedModes.length > 0) {
-    return {
-      allowed: false,
-      message: `You cannot grant work mode(s) you do not have: ${disallowedModes.join(", ")}`,
     };
   }
 
@@ -515,28 +363,20 @@ export const canActorManageRoleSpec = ({
 };
 
 export default {
-  WORK_MODES,
-  VALID_WORK_MODES,
   WORK_LEVELS,
   WORK_LEVEL_RANK,
-  WORK_MODE_TO_PERMISSION,
-  PERMISSION_TO_WORK_MODE,
   WORK_LEVEL_TO_PERMISSION,
   PERMISSION_TO_WORK_LEVEL,
-  isValidWorkMode,
   isValidWorkLevel,
-  normalizeWorkModes,
   normalizeWorkLevel,
   getHighestWorkLevel,
   expandWorkLevelHierarchy,
   sanitizePermissions,
   stripWorkAccessPermissions,
-  extractWorkModesFromPermissions,
   extractWorkLevelFromPermissions,
   inferLegacyCustomRoleWorkAccess,
   normalizeRoleWorkAccess,
   resolveEffectiveWorkAccess,
-  isWorkModeAllowed,
   isWorkLevelAllowed,
   isRequestedWorkContextCompatible,
   canActorManageRoleSpec,

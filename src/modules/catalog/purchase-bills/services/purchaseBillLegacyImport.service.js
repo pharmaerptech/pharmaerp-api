@@ -8,6 +8,7 @@ import journalVoucherService from "../../../finance/journal-vouchers/services/jo
 import { PURCHASE_BILL_STATUS } from "../constants/purchaseBill.constant.js";
 import { VOUCHER_TYPE } from "../../../finance/journal-vouchers/constants/voucherType.constant.js";
 import { VOUCHER_STATUS } from "../../../finance/journal-vouchers/constants/voucherStatus.constant.js";
+import inventoryAccountingService from "../../../finance/inventory-accounting/inventoryAccounting.service.js";
 
 const normalizeSupplierName = (name = "") => name.toUpperCase().replace(/M\/S\s*/gi, "").replace(/[^A-Z0-9]/g, "").trim();
 
@@ -178,13 +179,22 @@ const importSupplierBills = async (filePath, workspaceId, companyId, branchId, u
   await mongoose.models.Ledger?.createCollection().catch(() => {});
   await mongoose.models.AccountBalance?.createCollection().catch(() => {});
 
-  let cogsAccount = await mongoose.models.Account.findOne({ workspaceId, companyId, accountCode: "COGS" }) || await mongoose.models.Account.findOne({ workspaceId, companyId, accountCategory: "PURCHASE" });
-  let cashAccount = await mongoose.models.Account.findOne({ workspaceId, companyId, accountCode: "CASH" }) || await mongoose.models.Account.findOne({ workspaceId, companyId, accountCategory: "CASH" });
+  const { inventoryAccount: resolvedInvAcc, cogsAccount: resolvedCogsAcc } =
+    await inventoryAccountingService.resolveInventoryAccounts(workspaceId, companyId, userId);
+  let stockAccount = resolvedInvAcc || resolvedCogsAcc;
+  let cashAccount =
+    (await mongoose.models.Account.findOne({ workspaceId, companyId, accountCode: "CASH" })) ||
+    (await mongoose.models.Account.findOne({
+      workspaceId,
+      companyId,
+      accountCategory: "CASH",
+      accountCode: { $nin: ["SYS-COUNTER-CASH", "SYS-CASH-IN-TRANSIT"] },
+    }));
 
-  if (cogsAccount) {
-    // Pre-create COGS balance document outside transaction to avoid WriteConflict on repeated upserts
+  if (stockAccount) {
+    // Pre-create Medicine Stock balance document outside transaction to avoid WriteConflict on repeated upserts
     await mongoose.models.AccountBalance?.updateOne(
-      { accountId: cogsAccount._id, companyId, workspaceId },
+      { accountId: stockAccount._id, companyId, workspaceId },
       { $setOnInsert: { debitTotal: 0, creditTotal: 0, balance: 0, balanceType: "dr" } },
       { upsert: true }
     ).catch(() => {});
@@ -225,12 +235,13 @@ const importSupplierBills = async (filePath, workspaceId, companyId, branchId, u
     ).session(session).lean();
     const existingBillsSet = new Set(existingBills.map(b => `${b.supplierId}-${b.supplierInvoiceNo}`));
 
-    // We already found cogsAccount, just get it again with session to be safe
-    cogsAccount = await mongoose.models.Account.findOne({ workspaceId, companyId, accountCode: "COGS" }).session(session) || await mongoose.models.Account.findOne({ workspaceId, companyId, accountCategory: "PURCHASE" }).session(session);
+    const { inventoryAccount: sessionInvAcc, cogsAccount: sessionCogsAcc } =
+      await inventoryAccountingService.resolveInventoryAccounts(workspaceId, companyId, userId, { session });
+    stockAccount = sessionInvAcc || sessionCogsAcc;
 
     const combinedBillLines = [];
     const combinedPaymentLines = [];
-    let totalCogsDebit = 0;
+    let totalStockDebit = 0;
     let totalCashCredit = 0;
 
     for (const supplierData of parsedData) {
@@ -307,10 +318,10 @@ const importSupplierBills = async (filePath, workspaceId, companyId, branchId, u
         await SupplierModel.updateOne({ _id: matchedSupplier._id }, { ledgerAccountId: newAccount._id }, { session });
       }
 
-      if (matchedSupplier.ledgerAccountId && cogsAccount) {
-        // Compound Bills (Cr Supplier, Dr COGS aggregated)
+      if (matchedSupplier.ledgerAccountId && stockAccount) {
+        // Compound Bills (Cr Supplier, Dr Medicine Stock aggregated)
         if (legacyPurchaseBillTotal > 0) {
-          totalCogsDebit += legacyPurchaseBillTotal;
+          totalStockDebit += legacyPurchaseBillTotal;
           combinedBillLines.push({ 
             accountId: matchedSupplier.ledgerAccountId.toString(), 
             debit: 0, 
@@ -342,9 +353,9 @@ const importSupplierBills = async (filePath, workspaceId, companyId, branchId, u
     }
     
     // Dispatch Compound Bills JV
-    if (combinedBillLines.length > 0 && totalCogsDebit > 0) {
+    if (combinedBillLines.length > 0 && totalStockDebit > 0) {
       combinedBillLines.unshift({ 
-        accountId: cogsAccount._id.toString(), debit: totalCogsDebit, credit: 0, narration: "Bulk Legacy Purchase Bills (COGS)" 
+        accountId: stockAccount._id.toString(), debit: totalStockDebit, credit: 0, narration: "Bulk Legacy Purchase Bills (Medicine Stock)" 
       });
       const bulkBillRef = `LEGACY-BULK-BILLS-${Date.now()}`;
       await journalVoucherService.createJournalVoucher(workspaceId, companyId, userId, {
@@ -354,7 +365,7 @@ const importSupplierBills = async (filePath, workspaceId, companyId, branchId, u
 
     // Dispatch Compound Payments JV
     if (combinedPaymentLines.length > 0 && totalCashCredit > 0) {
-      const creditAccountId = cashAccount ? cashAccount._id.toString() : cogsAccount._id.toString();
+      const creditAccountId = cashAccount ? cashAccount._id.toString() : stockAccount._id.toString();
       combinedPaymentLines.push({ 
         accountId: creditAccountId, debit: 0, credit: totalCashCredit, narration: "Bulk Legacy Payments" 
       });

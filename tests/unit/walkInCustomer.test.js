@@ -1,5 +1,6 @@
 import {
   CUSTOMER_TYPE,
+  CUSTOMER_CATEGORY,
   WALK_IN_CUSTOMER_DEFAULTS,
 } from "../../src/modules/parties/customers/constants/customer.constant.js";
 import {
@@ -8,13 +9,15 @@ import {
 
 describe("Walk-in Customer Architecture & Rules", () => {
   describe("Constants & Schema Defaults", () => {
-    it("should export WALK_IN enum in CUSTOMER_TYPE", () => {
-      expect(CUSTOMER_TYPE.WALK_IN).toBe("walk_in");
+    it("should restrict CUSTOMER_TYPE to B2C/B2B and export WALK_IN in CUSTOMER_CATEGORY", () => {
+      expect(Object.values(CUSTOMER_TYPE)).toEqual(["B2C", "B2B"]);
+      expect(CUSTOMER_CATEGORY.WALK_IN).toBe("walk_in");
     });
 
-    it("should export strict WALK_IN_CUSTOMER_DEFAULTS with zero credit/advances", () => {
+    it("should export strict WALK_IN_CUSTOMER_DEFAULTS with B2C/walk_in and zero credit/advances", () => {
       expect(WALK_IN_CUSTOMER_DEFAULTS.name).toBe("Walk-in Customer");
-      expect(WALK_IN_CUSTOMER_DEFAULTS.customerType).toBe("walk_in");
+      expect(WALK_IN_CUSTOMER_DEFAULTS.customerType).toBe("B2C");
+      expect(WALK_IN_CUSTOMER_DEFAULTS.customerCategory).toBe("walk_in");
       expect(WALK_IN_CUSTOMER_DEFAULTS.isWalkIn).toBe(true);
       expect(WALK_IN_CUSTOMER_DEFAULTS.isSystemCustomer).toBe(true);
       expect(WALK_IN_CUSTOMER_DEFAULTS.creditLimit).toBe(0);

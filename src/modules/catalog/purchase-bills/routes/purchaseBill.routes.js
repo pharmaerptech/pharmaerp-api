@@ -3,7 +3,9 @@ import { Router } from "express";
 import authMiddleware from "../../../../middlewares/auth.middleware.js";
 import workspaceContextMiddleware from "../../../../middlewares/workspaceContext.middleware.js";
 import companyContextMiddleware from "../../../../middlewares/companyContext.middleware.js";
-import { requireMethodWorkAccess } from "../../../../middlewares/workAccess.middleware.js";
+import permissionMiddleware from "../../../../middlewares/permission.middleware.js";
+import { requireMethodPermission } from "../../../../middlewares/workAccess.middleware.js";
+import { PERMISSIONS } from "../../../core/access-control/constants/permission.constant.js";
 import validate from "../../../../middlewares/validate.middleware.js";
 
 import {
@@ -39,10 +41,27 @@ const router = Router();
 router.use(authMiddleware);
 router.use(workspaceContextMiddleware);
 router.use(companyContextMiddleware);
-router.use(requireMethodWorkAccess({ minLevel: "branch" }));
+router.use(
+  requireMethodPermission({
+    minLevel: "store",
+    view: PERMISSIONS.PURCHASE_VIEW,
+    create: [
+      PERMISSIONS.PURCHASE_CREATE,
+      PERMISSIONS.PURCHASE_UPDATE,
+      PERMISSIONS.PAYMENT_CREATE,
+    ],
+    update: PERMISSIONS.PURCHASE_UPDATE,
+    delete: PERMISSIONS.PURCHASE_DELETE,
+  }),
+);
 
 // Create purchase bill
-router.post("/", validate(createPurchaseBillSchema), createPurchaseBill);
+router.post(
+  "/",
+  permissionMiddleware(PERMISSIONS.PURCHASE_CREATE),
+  validate(createPurchaseBillSchema),
+  createPurchaseBill,
+);
 
 // Update purchase bill
 router.put(
@@ -95,12 +114,14 @@ router.post(
 // Bulk pay purchase bills
 router.post(
   "/bulk/pay",
+  permissionMiddleware([PERMISSIONS.PURCHASE_UPDATE, PERMISSIONS.PAYMENT_CREATE]),
   bulkPayPurchaseBills
 );
 
 // Pay purchase bill
 router.post(
   "/:billId/pay",
+  permissionMiddleware([PERMISSIONS.PURCHASE_UPDATE, PERMISSIONS.PAYMENT_CREATE]),
   validate(purchaseBillIdParamSchema, "params"),
   payPurchaseBill
 );

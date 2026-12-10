@@ -3,9 +3,8 @@ import { Router } from "express";
 import validate from "../../../../middlewares/validate.middleware.js";
 import authMiddleware from "../../../../middlewares/auth.middleware.js";
 import workspaceContextMiddleware from "../../../../middlewares/workspaceContext.middleware.js";
-import workAccessMiddleware, {
-  getMethodAwareModes,
-} from "../../../../middlewares/workAccess.middleware.js";
+import { requireMethodPermission } from "../../../../middlewares/workAccess.middleware.js";
+import { PERMISSIONS } from "../../../core/access-control/constants/permission.constant.js";
 
 import {
   getCatalogBankMasters,
@@ -25,10 +24,17 @@ const router = Router();
 router.use(authMiddleware);
 router.use(workspaceContextMiddleware);
 router.use(
-  workAccessMiddleware((req) => ({
-    minLevel: req.method === "GET" ? "branch" : "company",
-    modes: getMethodAwareModes(req),
-  })),
+  requireMethodPermission({
+    resolveMinLevel: (req) => (req.method === "GET" ? "store" : "business"),
+    view: [
+      PERMISSIONS.BANK_MASTER_VIEW,
+      PERMISSIONS.BANK_ACCOUNT_VIEW,
+      PERMISSIONS.BANK_ACCOUNT_CREATE,
+    ],
+    create: PERMISSIONS.BANK_MASTER_CREATE,
+    update: PERMISSIONS.BANK_MASTER_UPDATE,
+    delete: PERMISSIONS.BANK_MASTER_DELETE,
+  }),
 );
 
 // ---------------------

@@ -46,7 +46,6 @@ const toEnrichedRoleObject = (roleDoc) => {
 
   return {
     ...roleSafe,
-    workModes: workAccess.allowedWorkModes,
     workLevel: workAccess.highestWorkLevel,
     allowedWorkLevels: workAccess.allowedWorkLevels,
     workAccess,
@@ -70,7 +69,6 @@ const createDefaultRolesForWorkspace = async (workspaceId, userId) => {
     const defaultWorkAccess = DEFAULT_ROLE_WORK_ACCESS[roleCode] || {};
     const normalized = normalizeRoleWorkAccess({
       permissions: DEFAULT_ROLE_PERMISSIONS[roleCode] || [],
-      workModes: defaultWorkAccess.workModes,
       workLevel: defaultWorkAccess.workLevel,
       roleCode,
     });
@@ -80,7 +78,6 @@ const createDefaultRolesForWorkspace = async (workspaceId, userId) => {
       name: SYSTEM_ROLE_LABELS[roleCode],
       code: roleCode,
       description: SYSTEM_ROLE_DESCRIPTIONS[roleCode],
-      workModes: normalized.workModes,
       workLevel: normalized.workLevel,
       permissions: normalized.syncedPermissions,
       isSystem: true,
@@ -147,7 +144,6 @@ const createRole = async (workspaceId, userId, payload) => {
 
   const normalized = normalizeRoleWorkAccess({
     permissions: payload.permissions || [],
-    workModes: payload.workModes,
     workLevel: payload.workLevel,
     roleCode: code,
   });
@@ -156,7 +152,6 @@ const createRole = async (workspaceId, userId, payload) => {
     actorIsOwner: actor.isOwner,
     actorWorkAccess: actor.actorWorkAccess,
     actorPermissions: actor.actorPermissions,
-    targetWorkModes: normalized.workModes,
     targetWorkLevel: normalized.workLevel,
     targetPermissions: normalized.syncedPermissions,
     targetRoleCode: code,
@@ -171,7 +166,6 @@ const createRole = async (workspaceId, userId, payload) => {
     name: payload.name,
     code,
     description: payload.description,
-    workModes: normalized.workModes,
     workLevel: normalized.workLevel,
     permissions: normalized.syncedPermissions,
     isSystem: false,
@@ -265,20 +259,12 @@ const updateRole = async (roleId, workspaceId, userId, payload) => {
   if (payload.status !== undefined) role.status = payload.status;
 
   const hasAccessChanges =
-    payload.permissions !== undefined ||
-    payload.workModes !== undefined ||
-    payload.workLevel !== undefined;
+    payload.permissions !== undefined || payload.workLevel !== undefined;
 
   if (hasAccessChanges) {
     const normalized = normalizeRoleWorkAccess({
       permissions:
         payload.permissions !== undefined ? payload.permissions : role.permissions,
-      workModes:
-        payload.workModes !== undefined
-          ? payload.workModes
-          : payload.permissions !== undefined
-            ? undefined
-            : role.workModes,
       workLevel:
         payload.workLevel !== undefined
           ? payload.workLevel
@@ -292,7 +278,6 @@ const updateRole = async (roleId, workspaceId, userId, payload) => {
       actorIsOwner: actor.isOwner,
       actorWorkAccess: actor.actorWorkAccess,
       actorPermissions: actor.actorPermissions,
-      targetWorkModes: normalized.workModes,
       targetWorkLevel: normalized.workLevel,
       targetPermissions: normalized.syncedPermissions,
       targetRoleCode: role.code,
@@ -302,7 +287,6 @@ const updateRole = async (roleId, workspaceId, userId, payload) => {
       throw new ApiError(403, manageCheck.message);
     }
 
-    role.workModes = normalized.workModes;
     role.workLevel = normalized.workLevel;
     role.permissions = normalized.syncedPermissions;
   }
@@ -336,7 +320,6 @@ const deleteRole = async (roleId, workspaceId, userId) => {
     actorIsOwner: actor.isOwner,
     actorWorkAccess: actor.actorWorkAccess,
     actorPermissions: actor.actorPermissions,
-    targetWorkModes: targetWorkAccess.allowedWorkModes,
     targetWorkLevel: targetWorkAccess.highestWorkLevel,
     targetPermissions: role.permissions || [],
     targetRoleCode: role.code,
@@ -415,7 +398,6 @@ const assignRoleToMember = async (
     actorIsOwner: actor.isOwner,
     actorWorkAccess: actor.actorWorkAccess,
     actorPermissions: actor.actorPermissions,
-    targetWorkModes: targetWorkAccess.allowedWorkModes,
     targetWorkLevel: targetWorkAccess.highestWorkLevel,
     targetPermissions: role.permissions || [],
     targetRoleCode: role.code,

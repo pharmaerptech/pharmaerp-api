@@ -12,7 +12,8 @@ import {
 import authMiddleware from "../../../../middlewares/auth.middleware.js";
 import workspaceContextMiddleware from "../../../../middlewares/workspaceContext.middleware.js";
 import companyContextMiddleware from "../../../../middlewares/companyContext.middleware.js";
-import { requireMethodWorkAccess } from "../../../../middlewares/workAccess.middleware.js";
+import { requireMethodPermission } from "../../../../middlewares/workAccess.middleware.js";
+import { PERMISSIONS } from "../../../core/access-control/constants/permission.constant.js";
 
 const router = Router();
 
@@ -20,7 +21,15 @@ const router = Router();
 router.use(authMiddleware);
 router.use(workspaceContextMiddleware);
 router.use(companyContextMiddleware);
-router.use(requireMethodWorkAccess({ minLevel: "branch" }));
+router.use(
+  requireMethodPermission({
+    minLevel: "store",
+    view: PERMISSIONS.SALES_RETURN_VIEW,
+    create: [PERMISSIONS.SALES_RETURN_CREATE, PERMISSIONS.SALES_RETURN_UPDATE],
+    update: PERMISSIONS.SALES_RETURN_UPDATE,
+    delete: PERMISSIONS.SALES_RETURN_DELETE,
+  }),
+);
 
 // Routes
 router.get("/next-number", getNextReturnNumber);

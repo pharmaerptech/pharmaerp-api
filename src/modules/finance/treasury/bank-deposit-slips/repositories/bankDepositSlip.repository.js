@@ -14,8 +14,7 @@ const POPULATE_ACCOUNTS = [
   },
 ];
 
-const POPULATE_DAY_CLOSING = [
-  { path: "dayClosingId", select: "dayClosingNo date status" },
+const POPULATE_BUSINESS_DAY = [
   { path: "businessDayId", select: "businessDayNo businessDate status" },
 ];
 
@@ -37,7 +36,7 @@ const POPULATE_BRANCH = [
 const buildPopulate = () => [
   ...POPULATE_ACCOUNTS,
   ...POPULATE_BRANCH,
-  ...POPULATE_DAY_CLOSING,
+  ...POPULATE_BUSINESS_DAY,
   ...POPULATE_JOURNALS,
   ...POPULATE_USERS,
 ];
@@ -96,7 +95,6 @@ const getSlips = async (workspaceId, companyId, filters = {}, options = {}) => {
   if (filters.fromCashAccountId) query.fromCashAccountId = filters.fromCashAccountId;
   if (filters.toBankAccountId) query.toBankAccountId = filters.toBankAccountId;
   if (filters.branchId && filters.branchId !== "all") query.branchId = filters.branchId;
-  if (filters.dayClosingId) query.dayClosingId = filters.dayClosingId;
   if (filters.businessDayId) query.businessDayId = filters.businessDayId;
 
   if (filters.startDate || filters.endDate) {

@@ -1,5 +1,4 @@
 import { Shift } from "./shift.model.js";
-import { DayClosing } from "../day-closings/dayClosing.model.js";
 import { BusinessDay } from "../business-days/businessDay.model.js";
 import { getOpenBusinessDay } from "../business-days/businessDay.service.js";
 import SalesInvoice from "../../sales/invoices/models/invoice.model.js";

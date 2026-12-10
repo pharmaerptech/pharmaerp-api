@@ -4,8 +4,10 @@ import crypto from "crypto";
 import {
   CUSTOMER_STATUS,
   CUSTOMER_TYPE,
+  CUSTOMER_CATEGORY,
   CUSTOMER_OPENING_BALANCE_TYPE,
   CUSTOMER_CODE_PREFIX,
+  isValidGstNumber,
 } from "../constants/customer.constant.js";
 
 const ADDRESS_SCHEMA = new mongoose.Schema(
@@ -88,7 +90,14 @@ const customerSchema = new mongoose.Schema(
     customerType: {
       type: String,
       enum: Object.values(CUSTOMER_TYPE),
-      default: CUSTOMER_TYPE.RETAIL,
+      default: CUSTOMER_TYPE.B2C,
+      index: true,
+    },
+
+    customerCategory: {
+      type: String,
+      enum: Object.values(CUSTOMER_CATEGORY),
+      default: CUSTOMER_CATEGORY.RETAIL,
       index: true,
     },
 
@@ -299,12 +308,17 @@ export const generateCustomerCode = async () => {
 
 customerSchema.pre("validate", async function () {
   if (this.isWalkIn) {
+    this.customerType = CUSTOMER_TYPE.B2C;
+    this.customerCategory = CUSTOMER_CATEGORY.WALK_IN;
     this.creditLimit = 0;
     this.creditDays = 0;
     this.openingBalance = 0;
     this.advanceBalance = 0;
     this.creditNoteBalance = 0;
     this.creditOutstanding = 0;
+  }
+  if (this.customerType === CUSTOMER_TYPE.B2B && !isValidGstNumber(this.gstNumber)) {
+    this.invalidate("gstNumber", "A valid 15-character GST Number is required for B2B customers");
   }
   if (this.customerCode === "") {
     this.customerCode = null;
@@ -369,6 +383,7 @@ customerSchema.index({
   workspaceId: 1,
   companyId: 1,
   customerType: 1,
+  customerCategory: 1,
   status: 1,
   isDeleted: 1,
 });

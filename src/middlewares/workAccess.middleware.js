@@ -4,16 +4,16 @@ import ApiError from "../utils/ApiError.js";
 
 import workspaceRepository from "../modules/organization/workspaces/repositories/workspace.repository.js";
 import roleRepository from "../modules/core/access-control/repositories/role.repository.js";
-import memberAccessRepository from "../modules/core/access-control/repositories/memberAccess.repository.js";
 
 import { WORKSPACE_MEMBER_STATUS } from "../modules/organization/workspaces/constants/workspace.constant.js";
 import { ROLE_STATUS } from "../modules/core/access-control/constants/role.constant.js";
 import {
   WORK_LEVELS,
-  WORK_MODES,
   isRequestedWorkContextCompatible,
+  normalizeWorkLevel,
   resolveEffectiveWorkAccess,
 } from "../modules/core/access-control/utils/workAccess.helper.js";
+import permissionMiddleware from "./permission.middleware.js";
 
 const getScopedId = (req, headerName, key) =>
   req.headers?.[headerName] ||
@@ -22,22 +22,12 @@ const getScopedId = (req, headerName, key) =>
   req.body?.[key] ||
   null;
 
-export const getMethodAwareModes = (
-  req,
-  { readModes = [WORK_MODES.VIEW, WORK_MODES.OPERATION], writeModes = [WORK_MODES.OPERATION] } = {},
-) => {
-  const method = String(req.method || "GET").toUpperCase();
-  return method === "GET" || method === "HEAD" ? readModes : writeModes;
-};
-
-const createForbiddenError = (reason, requestedLevel, requestedMode, policy) => {
-  const message =
-    reason === "WORK_LEVEL_DENIED"
-      ? `Your role does not permit "${requestedLevel || policy?.minLevel || "requested"}" level access`
-      : `Your role does not permit "${requestedMode || (Array.isArray(policy?.modes) ? policy.modes.join("/") : "requested")}" work mode access`;
-
-  const error = new ApiError(403, message);
-  error.code = reason;
+const createLevelForbiddenError = (requestedLevel, policy) => {
+  const error = new ApiError(
+    403,
+    `Your role does not permit "${requestedLevel || policy?.minLevel || "requested"}" level access`,
+  );
+  error.code = "WORK_LEVEL_DENIED";
   return error;
 };
 
@@ -87,6 +77,9 @@ const workAccessMiddleware = (optionsOrResolver = {}) => {
 
       if (member.isOwner) {
         req.workAccess = resolveEffectiveWorkAccess({ isOwner: true });
+        req.workLevel =
+          normalizeWorkLevel(req.headers?.["x-work-level"]) ||
+          WORK_LEVELS.BUSINESS;
         return next();
       }
 
@@ -106,56 +99,11 @@ const workAccessMiddleware = (optionsOrResolver = {}) => {
         throw new ApiError(403, "Role is not active");
       }
 
-      let workAccess = resolveEffectiveWorkAccess({
+      const workAccess = resolveEffectiveWorkAccess({
         role: primaryRole,
         permissions: primaryRole.permissions || [],
         isOwner: false,
       });
-
-      // Branch-specific role override may adjust branch workModes/permissions,
-      // while NEVER escalating highestWorkLevel above primary role's ceiling.
-      const activeBranchId =
-        req.branchId ||
-        req.branch?._id ||
-        getScopedId(req, "x-branch-id", "branchId");
-
-      if (activeBranchId && policy.minLevel === WORK_LEVELS.BRANCH) {
-        const accessRecord =
-          await memberAccessRepository.findMemberAccessByUserAndWorkspace(
-            req.workspaceId,
-            req.user._id,
-            { populate: "branchAccess.roleId" },
-          );
-
-        const branchMatch = accessRecord?.branchAccess?.find(
-          (ba) =>
-            ba?.branchId &&
-            String(ba.branchId._id || ba.branchId) === String(activeBranchId) &&
-            ba.roleId,
-        );
-
-        if (branchMatch?.roleId) {
-          let branchRole = branchMatch.roleId;
-          if (!branchRole.permissions) {
-            branchRole = await roleRepository.findRoleByIdAndWorkspace(
-              branchRole,
-              req.workspaceId,
-            );
-          }
-          if (branchRole && branchRole.status === ROLE_STATUS.ACTIVE) {
-            const branchWorkAccess = resolveEffectiveWorkAccess({
-              role: branchRole,
-              permissions: branchRole.permissions || [],
-              isOwner: false,
-            });
-            workAccess = {
-              ...workAccess,
-              allowedWorkModes: branchWorkAccess.allowedWorkModes,
-              defaultWorkMode: branchWorkAccess.defaultWorkMode,
-            };
-          }
-        }
-      }
 
       req.workAccess = workAccess;
 
@@ -163,29 +111,27 @@ const workAccessMiddleware = (optionsOrResolver = {}) => {
         return next();
       }
 
-      const requestedLevel = req.headers?.["x-work-level"] || null;
-      const requestedMode = req.headers?.["x-work-mode"] || null;
+      const rawRequestedLevel = req.headers?.["x-work-level"] || null;
+      const requestedLevel = rawRequestedLevel
+        ? normalizeWorkLevel(rawRequestedLevel)
+        : null;
+
+      if (rawRequestedLevel && !requestedLevel) {
+        throw createLevelForbiddenError(rawRequestedLevel, policy);
+      }
 
       const check = isRequestedWorkContextCompatible({
         workAccess,
         requestedLevel,
-        requestedMode,
         minLevel: policy.minLevel || null,
-        allowedRouteModes: policy.modes || null,
         strictActiveLevel: policy.strictActiveLevel === true,
       });
 
       if (!check.allowed) {
-        throw createForbiddenError(
-          check.reason,
-          requestedLevel,
-          requestedMode,
-          policy,
-        );
+        throw createLevelForbiddenError(requestedLevel, policy);
       }
 
       req.workLevel = requestedLevel || workAccess.highestWorkLevel;
-      req.workMode = requestedMode || workAccess.defaultWorkMode;
 
       return next();
     } catch (error) {
@@ -196,14 +142,50 @@ const workAccessMiddleware = (optionsOrResolver = {}) => {
 
 export const requireWorkAccess = (policy) => workAccessMiddleware(policy);
 
-export const requireMethodWorkAccess = ({
+export const requireWorkLevel = (minLevel, extra = {}) =>
+  workAccessMiddleware({ minLevel, ...extra });
+
+/**
+ * Enforces BOTH workLevel hierarchy ("business" > "store") AND explicit
+ * method-aware RBAC permissions via permissionMiddleware.
+ */
+export const requireMethodPermission = ({
   minLevel = null,
-  readModes = [WORK_MODES.VIEW, WORK_MODES.OPERATION],
-  writeModes = [WORK_MODES.OPERATION],
-} = {}) =>
-  workAccessMiddleware((req) => ({
-    minLevel,
-    modes: getMethodAwareModes(req, { readModes, writeModes }),
+  strictActiveLevel = false,
+  view = null,
+  create = null,
+  update = null,
+  delete: del = null,
+  resolveMinLevel = null,
+} = {}) => {
+  const levelGuard = workAccessMiddleware((req) => ({
+    minLevel:
+      typeof resolveMinLevel === "function" ? resolveMinLevel(req) : minLevel,
+    strictActiveLevel,
   }));
+
+  return (req, res, next) => {
+    levelGuard(req, res, (err) => {
+      if (err) return next(err);
+
+      const method = String(req.method || "GET").toUpperCase();
+      let required = view;
+
+      if (method === "POST") {
+        required = create || update || view;
+      } else if (method === "PUT" || method === "PATCH") {
+        required = update || create;
+      } else if (method === "DELETE") {
+        required = del || update;
+      }
+
+      if (!required || (Array.isArray(required) && required.length === 0)) {
+        return next();
+      }
+
+      return permissionMiddleware(required)(req, res, next);
+    });
+  };
+};
 
 export default workAccessMiddleware;

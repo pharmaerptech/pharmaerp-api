@@ -3,9 +3,8 @@ import { Router } from "express";
 import validate from "../../../../middlewares/validate.middleware.js";
 import authMiddleware from "../../../../middlewares/auth.middleware.js";
 import workspaceContextMiddleware from "../../../../middlewares/workspaceContext.middleware.js";
-import workAccessMiddleware, {
-  getMethodAwareModes,
-} from "../../../../middlewares/workAccess.middleware.js";
+import { requireMethodPermission } from "../../../../middlewares/workAccess.middleware.js";
+import { PERMISSIONS } from "../../../core/access-control/constants/permission.constant.js";
 
 import {
   getCatalogUomMasters,
@@ -23,10 +22,17 @@ const router = Router();
 router.use(authMiddleware);
 router.use(workspaceContextMiddleware);
 router.use(
-  workAccessMiddleware((req) => ({
-    minLevel: req.method === "GET" ? "branch" : "company",
-    modes: getMethodAwareModes(req),
-  })),
+  requireMethodPermission({
+    resolveMinLevel: (req) => (req.method === "GET" ? "store" : "business"),
+    view: [
+      PERMISSIONS.UOM_VIEW,
+      PERMISSIONS.PRODUCT_VIEW,
+      PERMISSIONS.PRODUCT_CREATE,
+    ],
+    create: PERMISSIONS.UOM_CREATE,
+    update: PERMISSIONS.UOM_UPDATE,
+    delete: PERMISSIONS.UOM_DELETE,
+  }),
 );
 
 // ---------------------

@@ -56,7 +56,7 @@ export const pyramidGroupAccountsQuerySchema = Joi.object({
     .lowercase()
     .valid("dr", "cr", "all", "")
     .optional(),
-  includeSubgroups: Joi.boolean().default(false).optional(),
+  includeSubgroups: Joi.boolean().default(true).optional(),
   sortBy: Joi.string().trim().allow("").optional(),
   sortOrder: Joi.string().trim().lowercase().valid("asc", "desc", "").optional(),
   companyId: objectId.allow(null, "", "all").optional(),

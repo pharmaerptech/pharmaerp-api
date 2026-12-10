@@ -3,7 +3,9 @@ import Joi from "joi";
 import {
   CUSTOMER_STATUS,
   CUSTOMER_TYPE,
+  CUSTOMER_CATEGORY,
   CUSTOMER_OPENING_BALANCE_TYPE,
+  GSTIN_REGEX,
 } from "../constants/customer.constant.js";
 
 const objectId = Joi.string()
@@ -27,7 +29,16 @@ export const createCustomerSchema = Joi.object({
   branchId: objectId.allow(null).optional(),
   customerCode: Joi.string().trim().uppercase().max(50).allow(null, "").optional(),
   customerType: Joi.string()
+    .trim()
+    .uppercase()
     .valid(...Object.values(CUSTOMER_TYPE))
+    .default(CUSTOMER_TYPE.B2C)
+    .optional(),
+  customerCategory: Joi.string()
+    .trim()
+    .lowercase()
+    .valid(...Object.values(CUSTOMER_CATEGORY))
+    .default(CUSTOMER_CATEGORY.RETAIL)
     .optional(),
   name: Joi.string().trim().min(2).max(160).required(),
   mobile: Joi.string()
@@ -53,15 +64,28 @@ export const createCustomerSchema = Joi.object({
     .max(200)
     .allow(null, "")
     .optional(),
-  gstNumber: Joi.string()
-    .trim()
-    .uppercase()
-    .pattern(/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/)
-    .allow(null, "")
-    .optional()
-    .messages({
-      "string.pattern.base": "Invalid GST Number",
-    }),
+  gstNumber: Joi.when("customerType", {
+    is: CUSTOMER_TYPE.B2B,
+    then: Joi.string()
+      .trim()
+      .uppercase()
+      .pattern(GSTIN_REGEX)
+      .required()
+      .messages({
+        "any.required": "GST Number is required for B2B customers",
+        "string.empty": "GST Number is required for B2B customers",
+        "string.pattern.base": "Invalid GST Number format",
+      }),
+    otherwise: Joi.string()
+      .trim()
+      .uppercase()
+      .pattern(GSTIN_REGEX)
+      .allow(null, "")
+      .optional()
+      .messages({
+        "string.pattern.base": "Invalid GST Number",
+      }),
+  }),
   panNumber: Joi.string()
     .trim()
     .uppercase()
@@ -87,7 +111,14 @@ export const updateCustomerSchema = Joi.object({
   branchId: objectId.allow(null).optional(),
   customerCode: Joi.string().trim().uppercase().max(50).allow(null, "").optional(),
   customerType: Joi.string()
+    .trim()
+    .uppercase()
     .valid(...Object.values(CUSTOMER_TYPE))
+    .optional(),
+  customerCategory: Joi.string()
+    .trim()
+    .lowercase()
+    .valid(...Object.values(CUSTOMER_CATEGORY))
     .optional(),
   name: Joi.string().trim().min(2).max(160).optional(),
   mobile: Joi.string()
@@ -113,15 +144,27 @@ export const updateCustomerSchema = Joi.object({
     .max(200)
     .allow(null, "")
     .optional(),
-  gstNumber: Joi.string()
-    .trim()
-    .uppercase()
-    .pattern(/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/)
-    .allow(null, "")
-    .optional()
-    .messages({
-      "string.pattern.base": "Invalid GST Number",
-    }),
+  gstNumber: Joi.when("customerType", {
+    is: CUSTOMER_TYPE.B2B,
+    then: Joi.string()
+      .trim()
+      .uppercase()
+      .pattern(GSTIN_REGEX)
+      .messages({
+        "string.empty": "GST Number is required for B2B customers",
+        "string.pattern.base": "Invalid GST Number format",
+      })
+      .optional(),
+    otherwise: Joi.string()
+      .trim()
+      .uppercase()
+      .pattern(GSTIN_REGEX)
+      .allow(null, "")
+      .optional()
+      .messages({
+        "string.pattern.base": "Invalid GST Number",
+      }),
+  }),
   panNumber: Joi.string()
     .trim()
     .uppercase()
@@ -160,6 +203,7 @@ export const getCustomersQuerySchema = Joi.object({
     .valid(...Object.values(CUSTOMER_STATUS))
     .optional(),
   customerType: Joi.string().trim().optional(),
+  customerCategory: Joi.string().trim().optional(),
   isWalkIn: Joi.boolean().optional(),
   sort: Joi.string().trim().optional(),
   page: Joi.number().integer().min(1).default(1).optional(),

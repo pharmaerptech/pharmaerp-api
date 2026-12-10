@@ -48,31 +48,37 @@ const postJournalVoucher = async (voucherId, companyId, workspaceId, userId, opt
 
     const accountIds = lines.map((l) => l.accountId?._id || l.accountId);
 
-    // 1-3. Fetch account balances, last ledger entries, and account details CONCURRENTLY
-    const [balances, lastEntries, accounts] = await Promise.all([
-      AccountBalance.find({
-        accountId: { $in: accountIds },
-        companyId,
-        workspaceId,
-      }).session(session),
-      
-      Ledger.aggregate([
-        { $match: { 
-          accountId: { $in: accountIds.map(id => new mongoose.Types.ObjectId(id)) }, 
-          companyId: new mongoose.Types.ObjectId(companyId), 
-          workspaceId: new mongoose.Types.ObjectId(workspaceId) 
-        } },
-        { $sort: { voucherDate: -1, createdAt: -1 } },
-        {
-          $group: {
-            _id: "$accountId",
-            lastEntry: { $first: "$$ROOT" },
-          },
+    // 1-3. Fetch account balances, last ledger entries, and account details sequentially on session
+    // (MongoDB Node driver does not support concurrent Promise.all ops on a single ClientSession).
+    const balances = await AccountBalance.find({
+      accountId: { $in: accountIds },
+      companyId,
+      workspaceId,
+    }).session(session);
+
+    const lastEntries = await Ledger.aggregate([
+      {
+        $match: {
+          accountId: { $in: accountIds.map((id) => new mongoose.Types.ObjectId(id)) },
+          companyId: new mongoose.Types.ObjectId(companyId),
+          workspaceId: new mongoose.Types.ObjectId(workspaceId),
         },
-      ]).session(session),
-      
-      accountRepository.getAccountsByIds(accountIds, companyId, workspaceId, { session })
-    ]);
+      },
+      { $sort: { createdAt: -1, _id: -1 } },
+      {
+        $group: {
+          _id: "$accountId",
+          lastEntry: { $first: "$$ROOT" },
+        },
+      },
+    ]).session(session);
+
+    const accounts = await accountRepository.getAccountsByIds(
+      accountIds,
+      companyId,
+      workspaceId,
+      { session }
+    );
 
     const balanceMap = {};
     balances.forEach((b) => {
@@ -234,7 +240,8 @@ const reverseJournalVoucherBalances = async (voucher, lines, companyId, workspac
       workspaceId,
       debitChange,
       creditChange,
-      postingDate
+      postingDate,
+      { session }
     );
 
     // Re-calculate running balances now that the entries are removed

@@ -269,6 +269,11 @@ const salesReturnSchema = new mongoose.Schema(
         default: null,
       },
     },
+    isSalesClearing: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",

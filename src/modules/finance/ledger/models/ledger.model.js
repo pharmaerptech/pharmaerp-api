@@ -77,13 +77,23 @@ ledgerSchema.methods.toSafeObject = function () {
   return entry;
 };
 
-// Compound index for chronological querying of an account's ledger
+// Compound index for chronological querying & balance recalculation
 ledgerSchema.index({
   workspaceId: 1,
   companyId: 1,
   accountId: 1,
   voucherDate: 1,
   createdAt: 1,
+});
+
+// Compound index for descending account ledger table display (latest updated/created first)
+ledgerSchema.index({
+  workspaceId: 1,
+  companyId: 1,
+  accountId: 1,
+  updatedAt: -1,
+  createdAt: -1,
+  _id: -1,
 });
 
 

@@ -3,6 +3,7 @@ import {
   CASH_TRANSACTION_TYPE,
   CASH_TRANSACTION_DIRECTION,
   CASH_TRANSACTION_STATUS,
+  CASH_SETTLEMENT_STATUS,
 } from "../constants/cashTransaction.constant.js";
 
 const cashTransactionSchema = new mongoose.Schema(
@@ -105,6 +106,45 @@ const cashTransactionSchema = new mongoose.Schema(
       default: [],
     },
 
+    shiftId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Shift",
+      default: null,
+      index: true,
+    },
+
+    businessDayId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "BusinessDay",
+      default: null,
+      index: true,
+    },
+
+    cashLedgerAccountId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Account",
+      default: null,
+      index: true,
+    },
+
+    settlementStatus: {
+      type: String,
+      enum: Object.values(CASH_SETTLEMENT_STATUS),
+      default: CASH_SETTLEMENT_STATUS.PENDING_DAY_CLOSE,
+      index: true,
+    },
+
+    settledAt: {
+      type: Date,
+      default: null,
+    },
+
+    dayClosingVoucherId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "JournalVoucher",
+      default: null,
+    },
+
     status: {
       type: String,
       enum: Object.values(CASH_TRANSACTION_STATUS),
@@ -197,6 +237,14 @@ cashTransactionSchema.index({
   companyId: 1,
   transactionType: 1,
   direction: 1,
+  status: 1,
+  isDeleted: 1,
+});
+
+cashTransactionSchema.index({
+  companyId: 1,
+  branchId: 1,
+  settlementStatus: 1,
   status: 1,
   isDeleted: 1,
 });

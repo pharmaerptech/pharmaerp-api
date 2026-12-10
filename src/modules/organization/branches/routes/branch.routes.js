@@ -3,9 +3,11 @@ import { Router } from "express";
 import authMiddleware from "../../../../middlewares/auth.middleware.js";
 import workspaceContextMiddleware from "../../../../middlewares/workspaceContext.middleware.js";
 import companyContextMiddleware from "../../../../middlewares/companyContext.middleware.js";
+import permissionMiddleware from "../../../../middlewares/permission.middleware.js";
 import workAccessMiddleware, {
   requireWorkAccess,
 } from "../../../../middlewares/workAccess.middleware.js";
+import { PERMISSIONS } from "../../../core/access-control/constants/permission.constant.js";
 
 import validate from "../../../../middlewares/validate.middleware.js";
 
@@ -44,12 +46,14 @@ router.get(
 
 router.get(
   "/:branchId/members",
-  requireWorkAccess({ minLevel: "branch", modes: ["view", "operation"] }),
+  requireWorkAccess({ minLevel: "store" }),
+  permissionMiddleware([PERMISSIONS.BRANCH_VIEW, PERMISSIONS.WORKSPACE_MEMBER_VIEW]),
   getBranchMembers,
 );
 router.get(
   "/:branchId/employees",
-  requireWorkAccess({ minLevel: "branch", modes: ["view", "operation"] }),
+  requireWorkAccess({ minLevel: "store" }),
+  permissionMiddleware([PERMISSIONS.BRANCH_VIEW, PERMISSIONS.WORKSPACE_MEMBER_VIEW]),
   getBranchMembers,
 );
 
@@ -63,7 +67,8 @@ router.use(companyContextMiddleware);
 
 router.post(
   "/",
-  requireWorkAccess({ minLevel: "company", modes: ["operation"] }),
+  requireWorkAccess({ minLevel: "business" }),
+  permissionMiddleware(PERMISSIONS.BRANCH_CREATE),
   validate(createBranchSchema),
   createBranch,
 );
@@ -76,20 +81,22 @@ router.get(
 
 router.get(
   "/:branchId",
-  requireWorkAccess({ minLevel: "branch", modes: ["view", "operation"] }),
+  requireWorkAccess({ minLevel: "store" }),
   getBranchById,
 );
 
 router.patch(
   "/:branchId",
-  requireWorkAccess({ minLevel: "company", modes: ["operation"] }),
+  requireWorkAccess({ minLevel: "business" }),
+  permissionMiddleware(PERMISSIONS.BRANCH_UPDATE),
   validate(updateBranchSchema),
   updateBranch,
 );
 
 router.delete(
   "/:branchId",
-  requireWorkAccess({ minLevel: "company", modes: ["operation"] }),
+  requireWorkAccess({ minLevel: "business" }),
+  permissionMiddleware(PERMISSIONS.BRANCH_DELETE),
   deleteBranch,
 );
 

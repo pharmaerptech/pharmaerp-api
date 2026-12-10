@@ -35,6 +35,7 @@ const resolveExcludedBranchCashIds = async (workspaceId, companyId, branchId) =>
     workspaceId: new mongoose.Types.ObjectId(workspaceId),
     isDeleted: false,
     accountCategory: "CASH",
+    accountCode: { $nin: ["SYS-COUNTER-CASH", "SYS-CASH-IN-TRANSIT"] },
   };
   if (companyId && mongoose.Types.ObjectId.isValid(companyId)) {
     cashFilter.companyId = new mongoose.Types.ObjectId(companyId);
@@ -785,4 +786,5 @@ export default {
   getAllNatureGroupsForTree,
   getAccountsByGroupWithBalances,
   getAllAccountsWithBalances,
+  resolveExcludedBranchCashIds,
 };

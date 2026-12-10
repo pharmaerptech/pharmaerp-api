@@ -3,7 +3,8 @@
 import { jest } from "@jest/globals";
 
 import workAccessMiddleware, {
-  getMethodAwareModes,
+  requireWorkAccess,
+  requireMethodPermission,
 } from "../../src/middlewares/workAccess.middleware.js";
 import workspaceRepository from "../../src/modules/organization/workspaces/repositories/workspace.repository.js";
 import memberAccessRepository from "../../src/modules/core/access-control/repositories/memberAccess.repository.js";
@@ -34,8 +35,7 @@ const createReq = ({
 const mockMemberWithRole = ({
   isOwner = false,
   code = SYSTEM_ROLES.STAFF,
-  workModes = ["view"],
-  workLevel = "branch",
+  workLevel = "store",
   permissions = [PERMISSIONS.DASHBOARD_VIEW],
 } = {}) => {
   jest.spyOn(workspaceRepository, "findWorkspaceMember").mockResolvedValue({
@@ -48,152 +48,138 @@ const mockMemberWithRole = ({
       _id: "role1",
       code,
       status: ROLE_STATUS.ACTIVE,
-      workModes,
       workLevel,
       permissions,
     },
   });
 };
 
-describe("workAccess.middleware", () => {
+describe("workAccess.middleware (2-level Business & Store + method RBAC)", () => {
   afterEach(() => {
     jest.restoreAllMocks();
   });
 
-  test("Owner bypasses work mode and work level restrictions", async () => {
+  test("Owner bypasses work level and permission restrictions", async () => {
     mockMemberWithRole({ isOwner: true, code: SYSTEM_ROLES.OWNER });
     const req = createReq({
       method: "POST",
-      headers: { "x-work-level": "workspace", "x-work-mode": "operation" },
+      headers: { "x-work-level": "business" },
     });
     const next = mockNext();
 
-    await workAccessMiddleware({ minLevel: "workspace", modes: ["operation"] })(
-      req,
-      {},
-      next,
-    );
+    await requireWorkAccess({ minLevel: "business" })(req, {}, next);
 
     expect(next).toHaveBeenCalledWith();
     expect(req.workAccess.isOwner).toBe(true);
-    expect(req.workAccess.allowedWorkLevels).toEqual([
-      "workspace",
-      "company",
-      "branch",
-    ]);
+    expect(req.workAccess.allowedWorkLevels).toEqual(["business", "store"]);
   });
 
-  test("branch-only operation role is allowed at branch+operation and blocked at company/workspace or view", async () => {
+  test("store-only role is allowed at store regardless of read/write and blocked at business", async () => {
     mockMemberWithRole({
       code: SYSTEM_ROLES.CASHIER,
-      workModes: ["operation"],
-      workLevel: "branch",
-      permissions: [PERMISSIONS.WORK_MODE_OPERATION, PERMISSIONS.WORK_LEVEL_BRANCH],
+      workLevel: "store",
+      permissions: [
+        PERMISSIONS.WORK_LEVEL_STORE,
+        PERMISSIONS.DASHBOARD_VIEW,
+        PERMISSIONS.BILL_CREATE,
+      ],
     });
     jest
       .spyOn(memberAccessRepository, "findMemberAccessByUserAndWorkspace")
       .mockResolvedValue(null);
 
-    // Allowed at branch + operation
-    const nextOk = mockNext();
-    await workAccessMiddleware({ minLevel: "branch", modes: ["operation"] })(
-      createReq({
-        method: "POST",
-        headers: { "x-work-level": "branch", "x-work-mode": "operation" },
-      }),
+    const nextGet = mockNext();
+    await requireWorkAccess({ minLevel: "store" })(
+      createReq({ method: "GET", headers: { "x-work-level": "store" } }),
       {},
-      nextOk,
+      nextGet,
     );
-    expect(nextOk).toHaveBeenCalledWith();
+    expect(nextGet).toHaveBeenCalledWith();
 
-    // Blocked on company level route (even with operation mode)
-    const nextCoErr = mockNext();
-    await workAccessMiddleware({ minLevel: "company", modes: ["operation"] })(
-      createReq({
-        method: "POST",
-        headers: { "x-work-level": "branch", "x-work-mode": "operation" },
-      }),
+    const nextBizErr = mockNext();
+    await requireWorkAccess({ minLevel: "business" })(
+      createReq({ method: "GET", headers: { "x-work-level": "store" } }),
       {},
-      nextCoErr,
+      nextBizErr,
     );
-    expect(nextCoErr.mock.calls[0][0]).toMatchObject({
+    expect(nextBizErr.mock.calls[0][0]).toMatchObject({
       statusCode: 403,
       code: "WORK_LEVEL_DENIED",
     });
-
-    // Blocked when forging view mode even at branch
-    const nextViewErr = mockNext();
-    await workAccessMiddleware({ minLevel: "branch", modes: ["view"] })(
-      createReq({
-        method: "GET",
-        headers: { "x-work-level": "branch", "x-work-mode": "view" },
-      }),
-      {},
-      nextViewErr,
-    );
-    expect(nextViewErr.mock.calls[0][0]).toMatchObject({
-      statusCode: 403,
-      code: "WORK_MODE_DENIED",
-    });
   });
 
-  test("workspace + view-only role can read workspace/company/branch view routes but cannot run operation endpoints", async () => {
+  test("legacy headers (workspace/company -> business, branch -> store) normalize cleanly", async () => {
     mockMemberWithRole({
-      code: "workspace_auditor",
-      workModes: ["view"],
-      workLevel: "workspace",
-      permissions: [PERMISSIONS.WORK_MODE_VIEW, PERMISSIONS.WORK_LEVEL_WORKSPACE],
-    });
-
-    const nextView = mockNext();
-    await workAccessMiddleware({
-      minLevel: "company",
-      modes: ["view", "operation"],
-    })(
-      createReq({
-        method: "GET",
-        headers: { "x-work-level": "company", "x-work-mode": "view" },
-      }),
-      {},
-      nextView,
-    );
-    expect(nextView).toHaveBeenCalledWith();
-
-    const nextOp = mockNext();
-    await workAccessMiddleware((req) => ({
-      minLevel: "workspace",
-      modes: getMethodAwareModes(req),
-    }))(
-      createReq({
-        method: "POST",
-        headers: { "x-work-level": "workspace", "x-work-mode": "view" },
-      }),
-      {},
-      nextOp,
-    );
-    expect(nextOp.mock.calls[0][0]).toMatchObject({
-      statusCode: 403,
-      code: "WORK_MODE_DENIED",
-    });
-  });
-
-  test("allowBootDiscovery attaches workAccess without rejecting stale workspace headers on boot", async () => {
-    mockMemberWithRole({
-      code: SYSTEM_ROLES.STAFF,
-      workModes: ["view"],
-      workLevel: "branch",
-      permissions: [PERMISSIONS.WORK_MODE_VIEW, PERMISSIONS.WORK_LEVEL_BRANCH],
+      code: SYSTEM_ROLES.ADMIN,
+      workLevel: "business",
+      permissions: [PERMISSIONS.WORK_LEVEL_BUSINESS],
     });
 
     const req = createReq({
       method: "GET",
-      headers: { "x-work-level": "workspace", "x-work-mode": "operation" },
+      headers: { "x-work-level": "company" },
+    });
+    const next = mockNext();
+
+    await requireWorkAccess({ minLevel: "business", strictActiveLevel: true })(
+      req,
+      {},
+      next,
+    );
+    expect(next).toHaveBeenCalledWith();
+    expect(req.workLevel).toBe("business");
+  });
+
+  test("requireMethodPermission enforces level AND HTTP-method RBAC permissions", async () => {
+    mockMemberWithRole({
+      code: SYSTEM_ROLES.STAFF,
+      workLevel: "store",
+      permissions: [PERMISSIONS.WORK_LEVEL_STORE, PERMISSIONS.BILL_VIEW],
+    });
+    jest
+      .spyOn(memberAccessRepository, "findMemberAccessByUserAndWorkspace")
+      .mockResolvedValue(null);
+
+    const guard = requireMethodPermission({
+      minLevel: "store",
+      view: [PERMISSIONS.BILL_VIEW, PERMISSIONS.SALE_VIEW],
+      create: [PERMISSIONS.BILL_CREATE, PERMISSIONS.SALE_CREATE],
+    });
+
+    const nextRead = mockNext();
+    await guard(
+      createReq({ method: "GET", headers: { "x-work-level": "store" } }),
+      {},
+      nextRead,
+    );
+    expect(nextRead).toHaveBeenCalledWith();
+
+    const nextWrite = mockNext();
+    await guard(
+      createReq({ method: "POST", headers: { "x-work-level": "store" } }),
+      {},
+      nextWrite,
+    );
+    expect(nextWrite.mock.calls[0][0]).toMatchObject({
+      statusCode: 403,
+    });
+  });
+
+  test("allowBootDiscovery attaches workAccess without rejecting stale headers on boot", async () => {
+    mockMemberWithRole({
+      code: SYSTEM_ROLES.STAFF,
+      workLevel: "store",
+      permissions: [PERMISSIONS.WORK_LEVEL_STORE],
+    });
+
+    const req = createReq({
+      method: "GET",
+      headers: { "x-work-level": "business" },
     });
     const next = mockNext();
 
     await workAccessMiddleware({ allowBootDiscovery: true })(req, {}, next);
     expect(next).toHaveBeenCalledWith();
-    expect(req.workAccess.highestWorkLevel).toBe("branch");
+    expect(req.workAccess.highestWorkLevel).toBe("store");
   });
 });
-

@@ -5,6 +5,11 @@ export const CUSTOMER_STATUS = {
 };
 
 export const CUSTOMER_TYPE = {
+  B2C: "B2C",
+  B2B: "B2B",
+};
+
+export const CUSTOMER_CATEGORY = {
   RETAIL: "retail",
   WHOLESALE: "wholesale",
   HOSPITAL: "hospital",
@@ -14,10 +19,16 @@ export const CUSTOMER_TYPE = {
   OTHER: "other",
 };
 
+export const GSTIN_REGEX = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
+
+export const isValidGstNumber = (val) =>
+  Boolean(val && GSTIN_REGEX.test(String(val).trim().toUpperCase()));
+
 export const WALK_IN_CUSTOMER_DEFAULTS = {
   name: "Walk-in Customer",
   customerCode: "WALK-IN",
-  customerType: "walk_in",
+  customerType: "B2C",
+  customerCategory: "walk_in",
   isWalkIn: true,
   isSystemCustomer: true,
   creditLimit: 0,

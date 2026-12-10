@@ -28,6 +28,248 @@ import Branch from "../../../organization/branches/models/branch.model.js";
 import { decomposeCashAmount } from "../../../parties/customers/services/customerAdvance.service.js";
 import PurchaseReturn from "../../../catalog/purchase-returns/models/purchaseReturn.model.js";
 import { resolveCustomerHistoryScope } from "../../../parties/customers/helpers/customerHistoryScope.js";
+import Account from "../../../finance/chart-of-accounts/models/account.model.js";
+import voucherNumberService from "../../../finance/journal-vouchers/services/voucherNumber.service.js";
+import journalVoucherService from "../../../finance/journal-vouchers/services/journalVoucher.service.js";
+import cashTransactionRepository from "../../../finance/treasury/cash-management/cash-transactions/repositories/cashTransaction.repository.js";
+import customerAdvanceService from "../../../parties/customers/services/customerAdvance.service.js";
+import inventoryAccountingService from "../../../finance/inventory-accounting/inventoryAccounting.service.js";
+import { getSalesClearingAccount } from "../../../finance/treasury/shared/findOrCreateSystemAccount.js";
+
+const resolveSalesReturnAccount = async (workspaceId, companyId, session = null) => {
+  const findAcc = async (query) => {
+    const q = Account.findOne(query);
+    return session && q && typeof q.session === "function" ? q.session(session) : q;
+  };
+  return (
+    (await findAcc({ workspaceId, companyId, accountCode: "SALES-RETURNS" })) ||
+    (await findAcc({ workspaceId, companyId, accountCode: "SALES-REVENUE" })) ||
+    (await findAcc({ workspaceId, companyId, accountCategory: "SALES" }))
+  );
+};
+
+/**
+ * Post financial refund/credit Journal Voucher (or CashTransaction) AND
+ * perpetual Inventory Restock JV (DR INVENTORY-STOCK / CR COGS) for a Sales Return.
+ */
+export const postReturnAccounting = async ({
+  savedReturn,
+  customer,
+  resolvedBranchId,
+  returnType = "cash_refund",
+  dispensedDenoms = [],
+  changeDenoms = [],
+  resolvedShiftId = null,
+  resolvedBusinessDayId = null,
+  workspaceId,
+  companyId,
+  user = null,
+  session = null,
+}) => {
+  const resolvedWs = workspaceId || savedReturn?.workspaceId;
+  const resolvedComp = companyId || savedReturn?.companyId;
+  const grandTotal = Number(savedReturn?.grandTotal || 0);
+  let cashRefundHandled = false;
+
+  // 1. Financial refund / credit leg (routed to SYS-SALES-CLEARING until Business Day close)
+  if (grandTotal > 0) {
+    const salesClearingAccount = await getSalesClearingAccount(
+      resolvedWs,
+      resolvedComp,
+      user?._id || null,
+      session
+    );
+    const salesReturnAccount =
+      salesClearingAccount ||
+      (await resolveSalesReturnAccount(resolvedWs, resolvedComp, session));
+
+    if (salesClearingAccount && savedReturn && typeof savedReturn === "object") {
+      savedReturn.isSalesClearing = true;
+    }
+
+    if (salesReturnAccount) {
+      if (returnType === "cash_refund" && resolvedBranchId) {
+        const refNo = savedReturn.invoiceNo || savedReturn.returnNo;
+        const retDate = savedReturn.date || new Date();
+        const dispensedTotal = Array.isArray(dispensedDenoms)
+          ? dispensedDenoms.reduce((s, d) => s + Number(d.denomination || 0) * Number(d.quantity || 0), 0)
+          : 0;
+        const changeTotal = Array.isArray(changeDenoms)
+          ? changeDenoms.reduce((s, d) => s + Number(d.denomination || 0) * Number(d.quantity || 0), 0)
+          : 0;
+
+        if (dispensedTotal > grandTotal && changeTotal > 0) {
+          const outNum = await cashTransactionRepository.getNextTransactionNumber(resolvedComp, resolvedWs, { session });
+          const outVoucher = await voucherNumberService.generateVoucherNumber(resolvedComp, resolvedWs, "JOURNAL", { session });
+          await cashTransactionService.createCashTransaction(
+            resolvedWs,
+            resolvedComp,
+            user?._id || null,
+            {
+              transactionNumber: outNum,
+              voucherNumber: outVoucher,
+              transactionDate: retDate,
+              branchId: resolvedBranchId,
+              partition: "running",
+              transactionType: "CASH_OUT",
+              direction: "DEBIT",
+              amount: dispensedTotal,
+              referenceNumber: refNo,
+              narration: `Cash Refund Paid for Sales Return ${refNo}`,
+              counterpartyAccountId: salesReturnAccount._id,
+              denominations: dispensedDenoms,
+              shiftId: resolvedShiftId || null,
+              businessDayId: resolvedBusinessDayId || null,
+            },
+            session ? { session } : {}
+          );
+
+          const inNum = await cashTransactionRepository.getNextTransactionNumber(resolvedComp, resolvedWs, { session });
+          const inVoucher = await voucherNumberService.generateVoucherNumber(resolvedComp, resolvedWs, "JOURNAL", { session });
+          await cashTransactionService.createCashTransaction(
+            resolvedWs,
+            resolvedComp,
+            user?._id || null,
+            {
+              transactionNumber: inNum,
+              voucherNumber: inVoucher,
+              transactionDate: retDate,
+              branchId: resolvedBranchId,
+              partition: "running",
+              transactionType: "CASH_IN",
+              direction: "CREDIT",
+              amount: changeTotal,
+              referenceNumber: refNo,
+              narration: `Change Received on Cash Refund for Sales Return ${refNo}`,
+              counterpartyAccountId: salesReturnAccount._id,
+              denominations: changeDenoms,
+              shiftId: resolvedShiftId || null,
+              businessDayId: resolvedBusinessDayId || null,
+            },
+            session ? { session } : {}
+          );
+        } else {
+          const outNum = await cashTransactionRepository.getNextTransactionNumber(resolvedComp, resolvedWs, { session });
+          const outVoucher = await voucherNumberService.generateVoucherNumber(resolvedComp, resolvedWs, "JOURNAL", { session });
+          await cashTransactionService.createCashTransaction(
+            resolvedWs,
+            resolvedComp,
+            user?._id || null,
+            {
+              transactionNumber: outNum,
+              voucherNumber: outVoucher,
+              transactionDate: retDate,
+              branchId: resolvedBranchId,
+              partition: "running",
+              transactionType: "CASH_OUT",
+              direction: "DEBIT",
+              amount: grandTotal,
+              referenceNumber: refNo,
+              narration: `Cash Refund Paid for Sales Return ${refNo}`,
+              counterpartyAccountId: salesReturnAccount._id,
+              denominations: dispensedDenoms,
+              shiftId: resolvedShiftId || null,
+              businessDayId: resolvedBusinessDayId || null,
+            },
+            session ? { session } : {}
+          );
+        }
+        cashRefundHandled = true;
+      } else if (returnType === "advance_credit" || returnType === "credit_note") {
+        let customerLedgerAccountId = customer?.ledgerAccountId;
+        if (!customerLedgerAccountId && customer) {
+          const customerAcc = await customerAdvanceService.ensureCustomerLedgerAccount(
+            customer,
+            resolvedWs,
+            resolvedComp,
+            user?._id || null,
+            session
+          );
+          customerLedgerAccountId = customerAcc?._id;
+        }
+        if (customerLedgerAccountId) {
+          const voucherNumber = await voucherNumberService.generateVoucherNumber(
+            resolvedComp,
+            resolvedWs,
+            "JOURNAL",
+            { session }
+          );
+          const refNo = savedReturn.invoiceNo || savedReturn.returnNo;
+          const modeLabel = returnType === "credit_note" ? "Credit Note" : "Customer Advance";
+          await journalVoucherService.createJournalVoucher(
+            resolvedWs,
+            resolvedComp,
+            user?._id || null,
+            {
+              voucherNumber,
+              voucherDate: savedReturn.date || new Date(),
+              voucherType: "JOURNAL",
+              referenceNumber: refNo,
+              narration: `Sales Return (${modeLabel}) for ${refNo}`,
+              status: "POSTED",
+              lines: [
+                {
+                  accountId: salesReturnAccount._id.toString(),
+                  debit: grandTotal,
+                  credit: 0,
+                  narration: `Sales Return revenue reversal for ${refNo}`,
+                },
+                {
+                  accountId: customerLedgerAccountId.toString(),
+                  debit: 0,
+                  credit: grandTotal,
+                  narration: `${modeLabel} issued on Sales Return ${refNo}`,
+                },
+              ],
+            },
+            session ? { session } : {}
+          );
+        }
+      }
+    }
+  }
+
+  // 2. Perpetual Inventory Restock leg: DR INVENTORY-STOCK / CR COGS
+  if (Array.isArray(savedReturn?.items) && savedReturn.items.length > 0) {
+    const { totalCost, itemCosts } = await inventoryAccountingService.computeSaleItemsCogs(
+      savedReturn.items,
+      resolvedBranchId || savedReturn.branchId,
+      resolvedWs,
+      { session, preferItemCostPrice: true }
+    );
+    savedReturn.items.forEach((it, idx) => {
+      if (itemCosts[idx] && it && typeof it === "object") {
+        it.costPrice = itemCosts[idx].costPrice;
+        it.totalCost = itemCosts[idx].totalCost;
+      }
+    });
+    if (totalCost > 0) {
+      if (typeof savedReturn.markModified === "function") {
+        savedReturn.markModified("items");
+      }
+      const cogsVoucherNo = await voucherNumberService.generateVoucherNumber(
+        resolvedComp,
+        resolvedWs,
+        "JOURNAL",
+        { session }
+      );
+      await inventoryAccountingService.postInventoryCostVoucher({
+        voucherNumber: cogsVoucherNo,
+        voucherDate: savedReturn.date || new Date(),
+        referenceNumber: savedReturn.invoiceNo || savedReturn.returnNo,
+        narration: `Inventory Restock for Sales Return ${savedReturn.invoiceNo || savedReturn.returnNo}`,
+        totalCost,
+        workspaceId: resolvedWs,
+        companyId: resolvedComp,
+        userId: user?._id || null,
+        isReversal: true,
+        session,
+      });
+    }
+  }
+
+  return { cashRefundHandled };
+};
 
 /**
  * Restock inventory for returned items (increment Batch & ProductFacility quantities)
@@ -528,7 +770,14 @@ const recordCustomerReturn = async (
     let resolvedShiftId = returnData.shiftId || null;
     let resolvedBusinessDayId = null;
 
-    if (resolvedBranchId) {
+    if (!resolvedBranchId) {
+      throw new ApiError(
+        400,
+        "Cannot process return. A valid branch with an open Business Day and open Shift is required."
+      );
+    }
+
+    {
       const [activeBusinessDay, candidateShift] = await Promise.all([
         BusinessDay.findOne({
           branchId: resolvedBranchId,
@@ -750,6 +999,9 @@ const recordCustomerReturn = async (
             });
 
           if (matchedItem) {
+            if (!retItem.costPrice && Number(matchedItem.costPrice || 0) > 0) {
+              retItem.costPrice = Number(matchedItem.costPrice);
+            }
             const soldQty = Number(matchedItem.qty || 1);
             const alreadyReturnedQty = Number(matchedItem.returnedQty || 0);
             const availableQty = Math.max(0, soldQty - alreadyReturnedQty);
@@ -775,15 +1027,7 @@ const recordCustomerReturn = async (
     // 6. Build and save Sales Return Document in dedicated collection
     const isCustomerB2B =
       Boolean(customer?.isB2B) ||
-      [
-        "b2b",
-        "wholesale",
-        "hospital",
-        "clinic",
-        "corporate",
-        "distributor",
-        "institution",
-      ].includes(String(customer?.customerType || "").toLowerCase());
+      String(customer?.customerType || "").toUpperCase() === "B2B";
 
     let resolvedReturnBillingMode = "B2C";
     if (returnData.billingMode) {
@@ -833,6 +1077,7 @@ const recordCustomerReturn = async (
       creditStatus: "NA",
       creditPaidAmount: 0,
       creditTransactionId: null,
+      isSalesClearing: true,
       items: Array.isArray(returnData.items) ? returnData.items : [],
       doctor: returnData.doctor || null,
       doctorId: returnData.doctorId || null,
@@ -1137,8 +1382,29 @@ const recordCustomerReturn = async (
       await savedReturn.save({ session });
     }
 
-    // C. Cash Refund: deduct from running cash counter & update Branch Cash
-    else {
+    // C. Cash Refund: deduct from running cash counter & update Branch Cash via CashTransaction
+    let cashRefundHandled = false;
+    try {
+      const acctRes = await postReturnAccounting({
+        savedReturn,
+        customer,
+        resolvedBranchId,
+        returnType,
+        dispensedDenoms,
+        changeDenoms,
+        resolvedShiftId,
+        resolvedBusinessDayId,
+        workspaceId: resolvedWorkspaceId,
+        companyId: resolvedCompId,
+        user,
+        session,
+      });
+      cashRefundHandled = Boolean(acctRes?.cashRefundHandled);
+    } catch (retAcctErr) {
+      console.warn("[Sales Return] Return accounting error:", retAcctErr.message);
+    }
+
+    if (returnType === "cash_refund" && !cashRefundHandled) {
       try {
         if (resolvedBranchId) {
           await branchCashRepository.deductRunningCash(
@@ -2974,6 +3240,7 @@ const getCustomerReturns = async (
 
 export default {
   recordCustomerReturn,
+  postReturnAccounting,
   getNextReturnNumber,
   getAllCustomerReturns,
   getCustomerReturns,

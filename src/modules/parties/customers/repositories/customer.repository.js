@@ -119,10 +119,20 @@ const getCustomers = async (workspaceId, companyId, filters = {}, options = {}) 
   }
 
   if (filters.customerType) {
-    if (filters.customerType.includes(",")) {
-      query.customerType = { $in: filters.customerType.split(",").map((t) => t.trim()) };
+    const rawType = String(filters.customerType).trim();
+    if (rawType.includes(",")) {
+      query.customerType = { $in: rawType.split(",").map((t) => t.trim().toUpperCase()) };
     } else {
-      query.customerType = filters.customerType;
+      query.customerType = rawType.toUpperCase();
+    }
+  }
+
+  if (filters.customerCategory) {
+    const rawCat = String(filters.customerCategory).trim();
+    if (rawCat.includes(",")) {
+      query.customerCategory = { $in: rawCat.split(",").map((c) => c.trim().toLowerCase()) };
+    } else {
+      query.customerCategory = rawCat.toLowerCase();
     }
   }
 

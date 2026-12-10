@@ -228,6 +228,11 @@ const invoiceSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    isSalesClearing: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       default: null,

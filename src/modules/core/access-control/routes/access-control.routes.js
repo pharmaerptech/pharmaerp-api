@@ -45,14 +45,7 @@ router.use(authMiddleware);
 router.use(workspaceContextMiddleware);
 
 const bootSafeDiscovery = workAccessMiddleware({ allowBootDiscovery: true });
-const workspaceViewOrOp = requireWorkAccess({
-  minLevel: "workspace",
-  modes: ["view", "operation"],
-});
-const workspaceOperationOnly = requireWorkAccess({
-  minLevel: "workspace",
-  modes: ["operation"],
-});
+const businessAccess = requireWorkAccess({ minLevel: "business" });
 
 // Boot-safe discovery & own access checks
 router.get("/permissions", bootSafeDiscovery, getAvailablePermissions);
@@ -63,19 +56,33 @@ router.get("/check/branch/:branchId", bootSafeDiscovery, checkBranchAccess);
 // Roles
 router.post(
   "/roles",
-  workspaceOperationOnly,
+  businessAccess,
   permissionMiddleware(PERMISSIONS.ROLE_CREATE),
   validate(createRoleSchema),
   createRole,
 );
 
-router.get("/roles", workspaceViewOrOp, getWorkspaceRoles);
+router.get(
+  "/roles",
+  businessAccess,
+  permissionMiddleware([
+    PERMISSIONS.ROLE_VIEW,
+    PERMISSIONS.MEMBER_ACCESS_VIEW,
+    PERMISSIONS.WORKSPACE_MEMBER_VIEW,
+  ]),
+  getWorkspaceRoles,
+);
 
-router.get("/roles/:roleId", workspaceViewOrOp, getRoleById);
+router.get(
+  "/roles/:roleId",
+  businessAccess,
+  permissionMiddleware(PERMISSIONS.ROLE_VIEW),
+  getRoleById,
+);
 
 router.patch(
   "/roles/:roleId",
-  workspaceOperationOnly,
+  businessAccess,
   permissionMiddleware(PERMISSIONS.ROLE_UPDATE),
   validate(updateRoleSchema),
   updateRole,
@@ -83,7 +90,7 @@ router.patch(
 
 router.delete(
   "/roles/:roleId",
-  workspaceOperationOnly,
+  businessAccess,
   permissionMiddleware(PERMISSIONS.ROLE_DELETE),
   deleteRole,
 );
@@ -91,7 +98,7 @@ router.delete(
 // Member Role Assignment
 router.patch(
   "/members/:memberUserId/role",
-  workspaceOperationOnly,
+  businessAccess,
   permissionMiddleware([
     PERMISSIONS.ROLE_UPDATE,
     PERMISSIONS.MEMBER_ACCESS_UPDATE,
@@ -105,7 +112,7 @@ router.patch(
 // Member Access Management
 router.get(
   "/member-access",
-  workspaceViewOrOp,
+  businessAccess,
   permissionMiddleware([
     PERMISSIONS.MEMBER_ACCESS_VIEW,
     PERMISSIONS.WORKSPACE_MEMBER_VIEW,
@@ -115,13 +122,17 @@ router.get(
 
 router.get(
   "/member-access/:memberUserId",
-  workspaceViewOrOp,
+  businessAccess,
+  permissionMiddleware([
+    PERMISSIONS.MEMBER_ACCESS_VIEW,
+    PERMISSIONS.WORKSPACE_MEMBER_VIEW,
+  ]),
   getMemberAccess,
 );
 
 router.patch(
   "/member-access/:memberUserId",
-  workspaceOperationOnly,
+  businessAccess,
   permissionMiddleware([
     PERMISSIONS.MEMBER_ACCESS_UPDATE,
     PERMISSIONS.WORKSPACE_MEMBER_UPDATE,

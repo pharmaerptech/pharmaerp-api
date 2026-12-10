@@ -190,7 +190,9 @@ const getPyramidGroupAccounts = async (
       : scopedCompanyId;
 
   const includeSubgroups =
-    query?.includeSubgroups === true || query?.includeSubgroups === "true";
+    query?.includeSubgroups === undefined
+      ? true
+      : query?.includeSubgroups === true || query?.includeSubgroups === "true";
 
   const childGroups = await ledgerPyramidRepository.getChildGroups(
     group._id,

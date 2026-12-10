@@ -587,7 +587,9 @@ export const executeB2CImport = async (
         name: row.name,
         mobile: row.phone,
         customerCode: null, // B2C customerCode is omitted/skipped to prevent unique index collisions
-        customerType: "other",
+        customerType: "B2C",
+        customerCategory: "retail",
+        ledgerAccountId: null, // Lazy ledger: provisioned only if Credit / Advance activity occurs
         gender: row.gender || null,
         billingAddress: {
           city: row.city || null,
@@ -603,54 +605,11 @@ export const executeB2CImport = async (
     }
   }
 
-  // Insert genuinely new customers in batches
+  // Insert genuinely new B2C customers cleanly (without eager zero-balance ledger accounts)
   if (rowsToInsert.length > 0) {
-    const AccountGroup = mongoose.model("AccountGroup");
-    const Account = mongoose.model("Account");
-
-    let debtorsGroup =
-      (await AccountGroup.findOne({ workspaceId, companyId, groupCode: "SUNDRY_DEBTORS" })) ||
-      (await AccountGroup.findOne({ workspaceId, companyId, groupName: "Sundry Debtors" }));
-
-    const accountsToInsert = [];
-
     for (const cust of rowsToInsert) {
       cust.customerCode = null;
-
-      const accountId = new mongoose.Types.ObjectId();
-      cust.ledgerAccountId = accountId;
-
-      if (debtorsGroup) {
-        // High-entropy collision-free account code per customer using unique ObjectId and timestamp
-        const accCode = `CUST-${accountId.toString().slice(-8).toUpperCase()}-${Date.now().toString(36).toUpperCase()}`;
-        accountsToInsert.push({
-          _id: accountId,
-          workspaceId,
-          companyId,
-          accountCode: accCode,
-          accountName: `${cust.name} - Customer`,
-          accountGroupId: debtorsGroup._id,
-          accountNature: "ASSET",
-          accountCategory: "CUSTOMER",
-          openingBalance: 0,
-          openingBalanceType: "dr",
-          status: "active",
-          isSystemAccount: false,
-          createdBy: userId,
-        });
-      }
-    }
-
-    if (accountsToInsert.length > 0) {
-      try {
-        const insertedAccounts = await Account.insertMany(accountsToInsert, { ordered: false });
-        await accountBalanceRepository.ensureInitialAccountBalances(insertedAccounts);
-      } catch (accErr) {
-        if (Array.isArray(accErr?.insertedDocs) && accErr.insertedDocs.length > 0) {
-          await accountBalanceRepository.ensureInitialAccountBalances(accErr.insertedDocs);
-        }
-        console.warn("Some accounts failed to insert during B2C import:", accErr.message);
-      }
+      cust.ledgerAccountId = null;
     }
 
     try {

@@ -83,6 +83,7 @@ async function run() {
         isDeleted: { $ne: true },
         $or: [
           { isWalkIn: true },
+          { customerCategory: "walk_in" },
           { customerType: "walk_in" },
           { customerCode: "WALK-IN" },
           { name: { $regex: /^walk-?in\s*customer$/i } },
@@ -115,7 +116,8 @@ async function run() {
       const needsUpdate =
         !single.isWalkIn ||
         !single.isSystemCustomer ||
-        single.customerType !== "walk_in" ||
+        single.customerType !== "B2C" ||
+        single.customerCategory !== "walk_in" ||
         single.customerCode !== "WALK-IN" ||
         Number(single.creditLimit || 0) > 0 ||
         Number(single.creditDays || 0) > 0;
@@ -127,7 +129,8 @@ async function run() {
             $set: {
               name: "Walk-in Customer",
               customerCode: "WALK-IN",
-              customerType: "walk_in",
+              customerType: "B2C",
+              customerCategory: "walk_in",
               isWalkIn: true,
               isSystemCustomer: true,
               creditLimit: 0,
@@ -161,7 +164,8 @@ async function run() {
           $set: {
             name: "Walk-in Customer",
             customerCode: "WALK-IN",
-            customerType: "walk_in",
+            customerType: "B2C",
+            customerCategory: "walk_in",
             isWalkIn: true,
             isSystemCustomer: true,
             creditLimit: 0,

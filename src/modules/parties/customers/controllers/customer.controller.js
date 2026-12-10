@@ -197,7 +197,7 @@ export const previewImport = asyncHandler(async (req, res) => {
 
     const validCustomersData = parsedData
       .filter((r) => r.isValid)
-      .map((r) => ({ ...r.data, customerType: "other" }));
+      .map((r) => ({ ...r.data, customerType: "B2C", customerCategory: "retail" }));
 
     if (validCustomersData.length > 0) {
       try {

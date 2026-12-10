@@ -9,10 +9,14 @@ const cancelJournalVoucher = async (
   voucherId,
   companyId,
   workspaceId,
-  userId
+  userId,
+  options = {}
 ) => {
-  const session = await mongoose.startSession();
-  session.startTransaction();
+  const providedSession = options.session;
+  const session = providedSession || (await mongoose.startSession());
+  if (!providedSession) {
+    session.startTransaction();
+  }
 
   try {
     const voucher = await journalVoucherRepository.findVoucherByIdCompanyAndWorkspace(
@@ -51,15 +55,19 @@ const cancelJournalVoucher = async (
     voucher.status = VOUCHER_STATUS.CANCELLED;
     await voucher.save({ session });
 
-    await session.commitTransaction();
-    session.endSession();
+    if (!providedSession) {
+      await session.commitTransaction();
+      session.endSession();
+    }
 
     const voucherObj = voucher.toSafeObject();
     voucherObj.lines = lines.map((l) => l.toSafeObject());
     return voucherObj;
   } catch (error) {
-    await session.abortTransaction();
-    session.endSession();
+    if (!providedSession) {
+      await session.abortTransaction();
+      session.endSession();
+    }
     throw error;
   }
 };

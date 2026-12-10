@@ -11,7 +11,8 @@ import authMiddleware from "../../../../middlewares/auth.middleware.js";
 import workspaceContextMiddleware from "../../../../middlewares/workspaceContext.middleware.js";
 import companyContextMiddleware from "../../../../middlewares/companyContext.middleware.js";
 import { uploadLegacyImportFile } from "../../../../middlewares/upload.middleware.js";
-import { requireMethodWorkAccess } from "../../../../middlewares/workAccess.middleware.js";
+import { requireMethodPermission } from "../../../../middlewares/workAccess.middleware.js";
+import { PERMISSIONS } from "../../../core/access-control/constants/permission.constant.js";
 
 const router = Router();
 
@@ -19,7 +20,14 @@ const router = Router();
 router.use(authMiddleware);
 router.use(workspaceContextMiddleware);
 router.use(companyContextMiddleware);
-router.use(requireMethodWorkAccess({ minLevel: "company" }));
+router.use(
+  requireMethodPermission({
+    minLevel: "business",
+    view: [PERMISSIONS.SALE_VIEW, PERMISSIONS.BILL_VIEW],
+    create: [PERMISSIONS.SALE_CREATE, PERMISSIONS.BILL_CREATE],
+    update: [PERMISSIONS.SALE_UPDATE, PERMISSIONS.BILL_UPDATE],
+  }),
+);
 
 // Upload endpoint with disk storage
 router.post("/upload", uploadLegacyImportFile.single("file"), uploadFileController);

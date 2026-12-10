@@ -3,9 +3,8 @@ import { Router } from "express";
 import authMiddleware from "../../../../middlewares/auth.middleware.js";
 import workspaceContextMiddleware from "../../../../middlewares/workspaceContext.middleware.js";
 import companyContextMiddleware from "../../../../middlewares/companyContext.middleware.js";
-import workAccessMiddleware, {
-  getMethodAwareModes,
-} from "../../../../middlewares/workAccess.middleware.js";
+import { requireMethodPermission } from "../../../../middlewares/workAccess.middleware.js";
+import { PERMISSIONS } from "../../../core/access-control/constants/permission.constant.js";
 import validate from "../../../../middlewares/validate.middleware.js";
 
 import {
@@ -61,13 +60,21 @@ router.use(authMiddleware);
 router.use(workspaceContextMiddleware);
 router.use(companyContextMiddleware);
 router.use(
-  workAccessMiddleware((req) => ({
-    minLevel:
+  requireMethodPermission({
+    resolveMinLevel: (req) =>
       req.method === "DELETE" || req.path.startsWith("/import")
-        ? "company"
-        : "branch",
-    modes: getMethodAwareModes(req),
-  })),
+        ? "business"
+        : "store",
+    view: PERMISSIONS.CUSTOMER_VIEW,
+    create: [
+      PERMISSIONS.CUSTOMER_CREATE,
+      PERMISSIONS.CUSTOMER_UPDATE,
+      PERMISSIONS.PAYMENT_CREATE,
+      PERMISSIONS.SALE_CREATE,
+    ],
+    update: PERMISSIONS.CUSTOMER_UPDATE,
+    delete: PERMISSIONS.CUSTOMER_DELETE,
+  }),
 );
 
 

@@ -453,6 +453,65 @@ describe("Pyramid General Ledger - Service & Controller (Task 2)", () => {
       expect(res.childGroups).toHaveLength(1);
       expect(res.accounts).toHaveLength(1);
     });
+
+    it("getPyramidGroupAccounts should default includeSubgroups to true for parent groups like SUNDRY_DEBTORS and respect includeSubgroups=false", async () => {
+      const sundryId = new mongoose.Types.ObjectId().toString();
+      const b2cGroupId = new mongoose.Types.ObjectId().toString();
+      const b2bGroupId = new mongoose.Types.ObjectId().toString();
+
+      jest.spyOn(ledgerPyramidRepository, "findGroupByIdAndScope").mockResolvedValue({
+        _id: sundryId,
+        groupName: "Sundry Debtors",
+        groupCode: "SUNDRY_DEBTORS",
+        nature: "ASSET",
+        companyId: { _id: companyId, name: "Main Co" },
+      });
+      jest.spyOn(ledgerPyramidRepository, "getChildGroups").mockResolvedValue([
+        { _id: b2cGroupId, groupName: "Sundry Debtors - B2C", groupCode: "SUNDRY_DEBTORS_B2C" },
+        { _id: b2bGroupId, groupName: "Sundry Debtors - B2B", groupCode: "SUNDRY_DEBTORS_B2B" },
+      ]);
+      jest.spyOn(ledgerPyramidRepository, "getAllNatureGroupsForTree").mockResolvedValue([
+        { _id: sundryId, parentGroupId: null },
+        { _id: b2cGroupId, parentGroupId: sundryId },
+        { _id: b2bGroupId, parentGroupId: sundryId },
+      ]);
+      const accSpy = jest.spyOn(ledgerPyramidRepository, "getAccountsByGroupWithBalances").mockResolvedValue({
+        accounts: [
+          { _id: "c1", accountName: "B2C Credit Patient" },
+          { _id: "c2", accountName: "Apex Medicos B2B" },
+        ],
+        total: 2,
+        page: 1,
+        limit: 20,
+        summary: { totalAccounts: 2, activeAccounts: 2, totalDebit: 0, totalCredit: 0, drCount: 2, crCount: 0, netBalance: 0, netBalanceType: "dr" },
+      });
+
+      // Default call without includeSubgroups -> rolls up B2C & B2B
+      const rolledUpRes = await ledgerPyramidService.getPyramidGroupAccounts(workspaceId, companyId, sundryId, {});
+      expect(rolledUpRes.includeSubgroups).toBe(true);
+      expect(accSpy).toHaveBeenNthCalledWith(
+        1,
+        workspaceId,
+        companyId,
+        expect.arrayContaining([sundryId, b2cGroupId, b2bGroupId]),
+        expect.any(Object),
+        expect.any(Object)
+      );
+
+      // Explicit includeSubgroups: false -> direct group only
+      const directRes = await ledgerPyramidService.getPyramidGroupAccounts(workspaceId, companyId, sundryId, {
+        includeSubgroups: false,
+      });
+      expect(directRes.includeSubgroups).toBe(false);
+      expect(accSpy).toHaveBeenNthCalledWith(
+        2,
+        workspaceId,
+        companyId,
+        [sundryId],
+        expect.any(Object),
+        expect.any(Object)
+      );
+    });
   });
 
   describe("ledgerController pyramid endpoints", () => {

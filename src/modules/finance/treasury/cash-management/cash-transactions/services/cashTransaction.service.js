@@ -1,9 +1,10 @@
-﻿import mongoose from "mongoose";
+import mongoose from "mongoose";
 import ApiError from "../../../../../../utils/ApiError.js";
 import cashTransactionRepository from "../repositories/cashTransaction.repository.js";
 import {
   CASH_TRANSACTION_DIRECTION,
   CASH_TRANSACTION_STATUS,
+  CASH_SETTLEMENT_STATUS,
 } from "../constants/cashTransaction.constant.js";
 
 import BranchCash from "../../branch-cash/models/branchCash.model.js";
@@ -18,8 +19,12 @@ import journalPostingService from "../../../../journal-vouchers/services/journal
 import journalCancellationService from "../../../../journal-vouchers/services/journalCancellation.service.js";
 import { VOUCHER_TYPE } from "../../../../journal-vouchers/constants/voucherType.constant.js";
 import voucherNumberService from "../../../../journal-vouchers/services/voucherNumber.service.js";
+import BusinessDay from "../../../../../operations/business-days/businessDay.model.js";
+import { Shift } from "../../../../../operations/shifts/shift.model.js";
 
-import findOrCreateSystemAccount from "../../../shared/findOrCreateSystemAccount.js";
+import findOrCreateSystemAccount, {
+  getCounterCashClearingAccount,
+} from "../../../shared/findOrCreateSystemAccount.js";
 
 // ---------------------------------------------------------------------------
 // CREATE CASH TRANSACTION
@@ -58,7 +63,49 @@ const createCashTransaction = async (workspaceId, companyId, userId, payload, op
       throw new ApiError(400, "Branch Cash not found or inactive");
     }
 
-    const cashLedgerAccountId = branchCash.ledgerAccountId;
+    const isDirectBranchCash = payload.postDirectlyToBranchCash === true;
+    let cashLedgerAccountId = branchCash.ledgerAccountId;
+    let settlementStatus = CASH_SETTLEMENT_STATUS.DIRECT;
+
+    if (!isDirectBranchCash) {
+      const counterCashAccount = await getCounterCashClearingAccount(
+        workspaceId,
+        companyId,
+        userId,
+        session
+      );
+      cashLedgerAccountId = counterCashAccount._id;
+      settlementStatus = CASH_SETTLEMENT_STATUS.PENDING_DAY_CLOSE;
+    }
+
+    let resolvedShiftId = payload.shiftId || null;
+    let resolvedBusinessDayId = payload.businessDayId || null;
+
+    if (!isDirectBranchCash && branchId) {
+      if (!resolvedBusinessDayId) {
+        const activeDay = await BusinessDay.findOne({
+          branchId,
+          status: { $in: ["open", "closing"] },
+        })
+          .select("_id")
+          .session(session);
+        resolvedBusinessDayId = activeDay?._id || null;
+      }
+      if (!resolvedShiftId) {
+        const activeShift = await Shift.findOne({
+          branchId,
+          status: { $in: ["open", "closing"] },
+        })
+          .select("_id businessDayId")
+          .session(session);
+        if (activeShift) {
+          resolvedShiftId = activeShift._id;
+          if (!resolvedBusinessDayId && activeShift.businessDayId) {
+            resolvedBusinessDayId = activeShift.businessDayId;
+          }
+        }
+      }
+    }
 
     // 2a. PRE-FLIGHT: For DEBIT (cash going OUT), validate denomination sufficiency
     //     This check runs BEFORE any journal posting to prevent partial writes.
@@ -233,6 +280,10 @@ const createCashTransaction = async (workspaceId, companyId, userId, payload, op
       narration: narration || null,
       counterpartyAccountId: offsetLedgerAccountId,
       journalVoucherId: journalVoucher._id,
+      cashLedgerAccountId,
+      settlementStatus,
+      shiftId: resolvedShiftId,
+      businessDayId: resolvedBusinessDayId,
       status: CASH_TRANSACTION_STATUS.POSTED,
       postedAt: new Date(),
       postedBy: userId,
@@ -346,23 +397,71 @@ const cancelCashTransaction = async (id, companyId, workspaceId, userId, payload
       throw new ApiError(400, "Cash Transaction is already cancelled");
     }
 
-    await session.commitTransaction();
-    session.endSession();
-
-    // Reverse the journal voucher (manages its own session internally)
-    if (
-      cashTransaction.status === CASH_TRANSACTION_STATUS.POSTED &&
-      cashTransaction.journalVoucherId
-    ) {
-      await journalCancellationService.cancelJournalVoucher(
-        cashTransaction.journalVoucherId,
-        companyId,
-        workspaceId,
-        userId,
+    if (cashTransaction.settlementStatus === CASH_SETTLEMENT_STATUS.SETTLED) {
+      throw new ApiError(
+        400,
+        "Cannot cancel a cash transaction that has already been settled in Business Day Close."
       );
     }
 
-    // Update the cash transaction status
+    if (cashTransaction.status === CASH_TRANSACTION_STATUS.POSTED) {
+      const denoms = Array.isArray(cashTransaction.denominations)
+        ? cashTransaction.denominations
+        : [];
+      const partition = cashTransaction.cashPartition || "running";
+
+      if (denoms.length > 0 && cashTransaction.branchId) {
+        if (cashTransaction.direction === CASH_TRANSACTION_DIRECTION.CREDIT) {
+          if (partition === "running") {
+            await branchCashRepository.subtractRunningDenominations(
+              cashTransaction.branchId,
+              companyId,
+              denoms,
+              userId,
+              { session }
+            );
+          } else {
+            await branchCashRepository.subtractFrozenDenominations(
+              cashTransaction.branchId,
+              companyId,
+              denoms,
+              userId,
+              { session }
+            );
+          }
+        } else {
+          if (partition === "running") {
+            await branchCashRepository.addRunningDenominations(
+              cashTransaction.branchId,
+              companyId,
+              denoms,
+              userId,
+              { session }
+            );
+          } else {
+            await branchCashRepository.addFrozenDenominations(
+              cashTransaction.branchId,
+              companyId,
+              denoms,
+              userId,
+              { session }
+            );
+          }
+        }
+      }
+
+      if (cashTransaction.journalVoucherId) {
+        await journalCancellationService.cancelJournalVoucher(
+          cashTransaction.journalVoucherId,
+          companyId,
+          workspaceId,
+          userId,
+          { session }
+        );
+      }
+    }
+
+    // Update the cash transaction status atomically inside the session
     await mongoose.model("CashTransaction").updateOne(
       { _id: cashTransaction._id },
       {
@@ -373,7 +472,11 @@ const cancelCashTransaction = async (id, companyId, workspaceId, userId, payload
           cancellationReason: payload?.reason || null,
         },
       },
+      { session }
     );
+
+    await session.commitTransaction();
+    session.endSession();
 
     return getCashTransactionById(cashTransaction._id, companyId, workspaceId);
   } catch (error) {

@@ -120,7 +120,7 @@ const getGeneralLedger = async (workspaceId, companyId, query = {}) => {
     filter.voucherDate = dateRange;
   }
 
-  const sort = { voucherDate: 1, createdAt: 1 };
+  const sort = { updatedAt: -1, createdAt: -1, _id: -1 };
 
   if (all === true || all === "true") {
     const entries = await Ledger.find(filter)
@@ -198,7 +198,7 @@ const getCustomerLedger = async (workspaceId, companyId, query = {}) => {
     filter.voucherDate = dateRange;
   }
 
-  const sort = { voucherDate: 1, createdAt: 1 };
+  const sort = { updatedAt: -1, createdAt: -1, _id: -1 };
 
   if (all === true || all === "true") {
     const entries = await Ledger.find(filter)
@@ -367,7 +367,7 @@ const getSupplierLedger = async (workspaceId, companyId, query = {}) => {
     closingBalanceType,
   };
 
-  const sort = { voucherDate: 1, createdAt: 1 };
+  const sort = { updatedAt: -1, createdAt: -1, _id: -1 };
 
   if (all === true || all === "true") {
     const entries = await Ledger.find(filter)
@@ -460,7 +460,7 @@ const getCashBook = async (workspaceId, companyId, query = {}) => {
     filter.voucherDate = dateRange;
   }
 
-  const sort = { voucherDate: 1, createdAt: 1 };
+  const sort = { updatedAt: -1, createdAt: -1, _id: -1 };
 
   if (all === true || all === "true") {
     const entries = await Ledger.find(filter)
@@ -539,7 +539,7 @@ const getBankBook = async (workspaceId, companyId, query = {}) => {
     filter.voucherDate = dateRange;
   }
 
-  const sort = { voucherDate: 1, createdAt: 1 };
+  const sort = { updatedAt: -1, createdAt: -1, _id: -1 };
 
   if (all === true || all === "true") {
     const entries = await Ledger.find(filter)
@@ -603,7 +603,23 @@ const getProfitLoss = async (workspaceId, companyId, filters = {}) => {
   const accountIds = accounts.map((a) => a._id);
 
   if (accountIds.length === 0) {
-    return { income: [], expenses: [], totalIncome: 0, totalExpenses: 0, netProfit: 0 };
+    return {
+      income: [],
+      expenses: [],
+      cogsAccounts: [],
+      operatingExpenses: [],
+      salesIncome: [],
+      otherIncome: [],
+      totalIncome: 0,
+      totalExpenses: 0,
+      netSales: 0,
+      totalCogs: 0,
+      totalOperatingExpenses: 0,
+      grossProfit: 0,
+      grossMarginPct: 0,
+      netProfit: 0,
+      isProfit: true,
+    };
   }
 
   let amountMap = {};
@@ -661,10 +677,25 @@ const getProfitLoss = async (workspaceId, companyId, filters = {}) => {
     }
   }
 
+  const round2 = (v) => Math.round((Number(v || 0) + Number.EPSILON) * 100) / 100;
+  const isSalesAccount = (acc) =>
+    acc?.accountCategory === "SALES" ||
+    ["SALES-REVENUE", "SALES-RETURNS", "SALES-DISCOUNT"].includes(String(acc?.accountCode || "").toUpperCase());
+  const isCogsAccount = (acc) =>
+    acc?.accountCategory === "PURCHASE" ||
+    ["COGS", "PURCHASE-DISCOUNT"].includes(String(acc?.accountCode || "").toUpperCase());
+
   const income = [];
   const expenses = [];
+  const salesIncome = [];
+  const otherIncome = [];
+  const cogsAccounts = [];
+  const operatingExpenses = [];
   let totalIncome = 0;
   let totalExpenses = 0;
+  let netSales = 0;
+  let totalCogs = 0;
+  let totalOperatingExpenses = 0;
 
   for (const account of accounts) {
     const amounts = amountMap[account._id.toString()] || { debitTotal: 0, creditTotal: 0 };
@@ -673,38 +704,74 @@ const getProfitLoss = async (workspaceId, companyId, filters = {}) => {
     let netAmount = 0;
 
     if (account.accountNature === "INCOME") {
-      netAmount = amounts.creditTotal - amounts.debitTotal;
-      income.push({
+      netAmount = round2(amounts.creditTotal - amounts.debitTotal);
+      const entry = {
         accountId: account._id,
         accountCode: account.accountCode,
         accountName: account.accountName,
         accountCategory: account.accountCategory,
         amount: netAmount,
-      });
+      };
+      income.push(entry);
       totalIncome += netAmount;
+      if (isSalesAccount(account)) {
+        salesIncome.push(entry);
+        netSales += netAmount;
+      } else {
+        otherIncome.push(entry);
+      }
     } else if (account.accountNature === "EXPENSE") {
-      netAmount = amounts.debitTotal - amounts.creditTotal;
-      expenses.push({
+      netAmount = round2(amounts.debitTotal - amounts.creditTotal);
+      const entry = {
         accountId: account._id,
         accountCode: account.accountCode,
         accountName: account.accountName,
         accountCategory: account.accountCategory,
         amount: netAmount,
-      });
+      };
+      expenses.push(entry);
       totalExpenses += netAmount;
+      if (isCogsAccount(account)) {
+        cogsAccounts.push(entry);
+        totalCogs += netAmount;
+      } else {
+        operatingExpenses.push(entry);
+        totalOperatingExpenses += netAmount;
+      }
     }
   }
 
   income.sort((a, b) => a.accountCode.localeCompare(b.accountCode));
   expenses.sort((a, b) => a.accountCode.localeCompare(b.accountCode));
+  salesIncome.sort((a, b) => a.accountCode.localeCompare(b.accountCode));
+  otherIncome.sort((a, b) => a.accountCode.localeCompare(b.accountCode));
+  cogsAccounts.sort((a, b) => a.accountCode.localeCompare(b.accountCode));
+  operatingExpenses.sort((a, b) => a.accountCode.localeCompare(b.accountCode));
 
-  const netProfit = totalIncome - totalExpenses;
+  totalIncome = round2(totalIncome);
+  totalExpenses = round2(totalExpenses);
+  netSales = round2(netSales);
+  totalCogs = round2(totalCogs);
+  totalOperatingExpenses = round2(totalOperatingExpenses);
+
+  const grossProfit = round2(netSales - totalCogs);
+  const grossMarginPct = netSales > 0 ? round2((grossProfit / netSales) * 100) : 0;
+  const netProfit = round2(totalIncome - totalExpenses);
 
   return {
     income,
     expenses,
+    salesIncome,
+    otherIncome,
+    cogsAccounts,
+    operatingExpenses,
     totalIncome,
     totalExpenses,
+    netSales,
+    totalCogs,
+    totalOperatingExpenses,
+    grossProfit,
+    grossMarginPct,
     netProfit,
     isProfit: netProfit >= 0,
   };
@@ -882,7 +949,7 @@ const getGstReport = async (workspaceId, companyId, filters = {}) => {
   const gstEntries = await Ledger.find(ledgerFilter)
     .populate("accountId", "accountName accountCode accountNature")
     .populate("voucherId", "voucherType referenceNumber narration status voucherDate voucherNumber")
-    .sort({ voucherDate: 1, createdAt: 1 })
+    .sort({ updatedAt: -1, createdAt: -1, _id: -1 })
     .lean();
 
   const outputGst = []; // creditTotal > debitTotal → liability (collected from customer)

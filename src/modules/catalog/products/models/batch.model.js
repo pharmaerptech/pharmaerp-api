@@ -47,6 +47,7 @@ const batchSchema = new mongoose.Schema(
     ptr: { type: Number, default: 0 },
     pts: { type: Number, default: 0 },
     rate: { type: Number, default: 0 },
+    unitCost: { type: Number, default: 0 },
 
     finalRateA: { type: Number, set: (v) => parseFloat(Number(v || 0).toFixed(2)) },
     finalRateB: { type: Number, set: (v) => parseFloat(Number(v || 0).toFixed(2)) },

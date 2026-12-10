@@ -85,6 +85,27 @@ const getCashInTransitAccount = async (
 };
 
 /**
+ * Resolves a slip date for ledger posting: if given a date-only "YYYY-MM-DD" string
+ * for today, attaches the current posting timestamp instead of midnight 00:00:00Z so
+ * same-day chronological sequence (e.g. Branch Cash OB -> Bank Deposit) is preserved.
+ */
+export const resolveSlipVoucherDate = (rawDate) => {
+  if (!rawDate) return new Date();
+  if (rawDate instanceof Date) return rawDate;
+  const trimmed = String(rawDate).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const todayUtc = new Date().toISOString().slice(0, 10);
+    if (trimmed === todayUtc) {
+      return new Date();
+    }
+    const now = new Date();
+    const [y, m, d] = trimmed.split("-").map(Number);
+    return new Date(Date.UTC(y, m - 1, d, now.getUTCHours(), now.getUTCMinutes(), now.getUTCSeconds(), now.getUTCMilliseconds()));
+  }
+  return new Date(rawDate);
+};
+
+/**
  * Create + post a CONTRA journal voucher.
  * Lines: [{ accountId, debit, credit, narration }]
  */
@@ -113,7 +134,7 @@ const createAndPostContraVoucher = async (
       workspaceId,
       companyId,
       voucherNumber,
-      voucherDate: new Date(voucherDate),
+      voucherDate: resolveSlipVoucherDate(voucherDate),
       voucherType: VOUCHER_TYPE.CONTRA,
       referenceNumber: referenceNumber || null,
       narration,
@@ -265,25 +286,6 @@ const createBankDepositSlip = async (
       session,
     );
 
-    // ── 8. Auto-link open day closing (Legacy) ────────────────────────────────────
-    let resolvedDayClosingId = payload.dayClosingId || null;
-    if (!resolvedDayClosingId && branchId) {
-      try {
-        const { DayClosing } = await import(
-          "../../../../operations/day-closings/dayClosing.model.js"
-        );
-        const activeDayClosing = await DayClosing.findOne({
-          companyId,
-          workspaceId,
-          branchId,
-          status: { $in: ["draft", "open"] },
-        }).select("_id").session(session);
-        if (activeDayClosing) resolvedDayClosingId = activeDayClosing._id;
-      } catch (dcErr) {
-        console.warn("[BankDepositSlip] Could not auto-link day closing:", dcErr.message);
-      }
-    }
-
     // ── 8. Auto-link open Business Day (required) ─────────────────────────
     let resolvedBusinessDayId = payload.businessDayId || null;
 
@@ -324,7 +326,6 @@ const createBankDepositSlip = async (
         workspaceId,
         companyId,
         branchId,
-        dayClosingId: resolvedDayClosingId,
         businessDayId: resolvedBusinessDayId,
         slipNumber,
         slipDate: new Date(slipDate),
