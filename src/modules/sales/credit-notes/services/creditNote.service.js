@@ -2,7 +2,11 @@ import mongoose from "mongoose";
 import CreditNote from "../models/creditNote.model.js";
 import creditNoteRepository from "../repositories/creditNote.repository.js";
 import Customer from "../../../parties/customers/models/customer.model.js";
-import { CREDIT_NOTE_STATUS, CREDIT_NOTE_SOURCE, DEFAULT_CREDIT_NOTE_VALIDITY_DAYS } from "../constants/creditNote.constant.js";
+import {
+  CREDIT_NOTE_STATUS,
+  CREDIT_NOTE_SOURCE,
+  DEFAULT_CREDIT_NOTE_VALIDITY_DAYS,
+} from "../constants/creditNote.constant.js";
 import ApiError from "../../../../utils/ApiError.js";
 
 /**
@@ -43,7 +47,10 @@ export const issueCreditNote = async (data, options = {}) => {
   } = data;
 
   if (!totalAmount || Number(totalAmount) <= 0) {
-    throw new ApiError(400, "Credit note total amount must be greater than zero");
+    throw new ApiError(
+      400,
+      "Credit note total amount must be greater than zero",
+    );
   }
 
   const finalTotal = Math.round(Number(totalAmount) * 100) / 100;
@@ -54,7 +61,7 @@ export const issueCreditNote = async (data, options = {}) => {
     workspaceId,
     branchId,
     new Date(),
-    session
+    session,
   );
 
   // Compute expiry date
@@ -67,11 +74,11 @@ export const issueCreditNote = async (data, options = {}) => {
 
   const isSupplier = data.partyType === "SUPPLIER" || Boolean(data.supplierId);
   const partyType = isSupplier ? "SUPPLIER" : "CUSTOMER";
-  const customerId = isSupplier ? null : (data.customerId || null);
-  const supplierId = isSupplier ? (data.supplierId || null) : null;
-  const supplierName = isSupplier ? (data.supplierName || null) : null;
-  const supplierPhone = isSupplier ? (data.supplierPhone || null) : null;
-  const supplierGst = isSupplier ? (data.supplierGst || null) : null;
+  const customerId = isSupplier ? null : data.customerId || null;
+  const supplierId = isSupplier ? data.supplierId || null : null;
+  const supplierName = isSupplier ? data.supplierName || null : null;
+  const supplierPhone = isSupplier ? data.supplierPhone || null : null;
+  const supplierGst = isSupplier ? data.supplierGst || null : null;
 
   // Create Credit Note
   const creditNotePayload = {
@@ -117,7 +124,9 @@ export const issueCreditNote = async (data, options = {}) => {
     createdByName: user?.name || null,
   };
 
-  const [createdNote] = await CreditNote.create([creditNotePayload], { session });
+  const [createdNote] = await CreditNote.create([creditNotePayload], {
+    session,
+  });
 
   if (isSupplier && supplierId) {
     try {
@@ -129,37 +138,36 @@ export const issueCreditNote = async (data, options = {}) => {
       const Supplier = mongoose.model("Supplier");
       const supplier = await Supplier.findById(resolvedSupplierId);
       if (supplier) {
-        const { ensureSupplierLedgerAccount } = await import(
-          "../../../parties/suppliers/services/supplier.service.js"
-        );
+        const { ensureSupplierLedgerAccount } =
+          await import("../../../parties/suppliers/services/supplier.service.js");
         const supplierAccountId = await ensureSupplierLedgerAccount(
           supplier,
           resolvedCompanyId,
           resolvedWorkspaceId,
-          resolvedUserId
+          resolvedUserId,
         );
 
-        const { ensurePurchaseAccounts, buildPurchaseReturnJournalLines } = await import(
-          "../../../catalog/purchase-returns/services/purchaseReturn.service.js"
-        );
-        const { default: inventoryAccountingService } = await import(
-          "../../../finance/inventory-accounting/inventoryAccounting.service.js"
-        );
-        const { inventoryAccount, cogsAccount, taxAccount } = await ensurePurchaseAccounts(
-          resolvedWorkspaceId,
-          resolvedCompanyId,
-          resolvedUserId,
-          session ? { session } : {}
-        );
+        const { ensurePurchaseAccounts, buildPurchaseReturnJournalLines } =
+          await import("../../../catalog/purchase-returns/services/purchaseReturn.service.js");
+        const { default: inventoryAccountingService } =
+          await import("../../../finance/inventory-accounting/inventoryAccounting.service.js");
+        const { inventoryAccount, cogsAccount, taxAccount } =
+          await ensurePurchaseAccounts(
+            resolvedWorkspaceId,
+            resolvedCompanyId,
+            resolvedUserId,
+            session ? { session } : {},
+          );
         const stockAccount = inventoryAccount || cogsAccount;
 
         if (supplierAccountId && stockAccount) {
-          const { totalCost: bookCost } = await inventoryAccountingService.computeSaleItemsCogs(
-            Array.isArray(items) ? items : [],
-            branchId,
-            resolvedWorkspaceId,
-            session ? { session } : {}
-          );
+          const { totalCost: bookCost } =
+            await inventoryAccountingService.computeSaleItemsCogs(
+              Array.isArray(items) ? items : [],
+              branchId,
+              resolvedWorkspaceId,
+              session ? { session } : {},
+            );
 
           const lines = buildPurchaseReturnJournalLines({
             supplierAccountId,
@@ -176,15 +184,12 @@ export const issueCreditNote = async (data, options = {}) => {
             varianceNarration: `Credit Note cost variance #${creditNoteNo}`,
           });
 
-          const { default: journalVoucherService } = await import(
-            "../../../finance/journal-vouchers/services/journalVoucher.service.js"
-          );
-          const { VOUCHER_TYPE } = await import(
-            "../../../finance/journal-vouchers/constants/voucherType.constant.js"
-          );
-          const { VOUCHER_STATUS } = await import(
-            "../../../finance/journal-vouchers/constants/voucherStatus.constant.js"
-          );
+          const { default: journalVoucherService } =
+            await import("../../../finance/journal-vouchers/services/journalVoucher.service.js");
+          const { VOUCHER_TYPE } =
+            await import("../../../finance/journal-vouchers/constants/voucherType.constant.js");
+          const { VOUCHER_STATUS } =
+            await import("../../../finance/journal-vouchers/constants/voucherStatus.constant.js");
 
           const createdJV = await journalVoucherService.createJournalVoucher(
             resolvedWorkspaceId,
@@ -198,47 +203,55 @@ export const issueCreditNote = async (data, options = {}) => {
               narration: `Credit Note #${creditNoteNo} to ${supplier.businessName || supplier.name || "Supplier"}`,
               status: VOUCHER_STATUS.POSTED,
             },
-            session ? { session } : {}
+            session ? { session } : {},
           );
 
           if (createdJV?._id && createdJV.status !== VOUCHER_STATUS.POSTED) {
-            const { default: journalPostingService } = await import(
-              "../../../finance/journal-vouchers/services/journalPosting.service.js"
-            );
+            const { default: journalPostingService } =
+              await import("../../../finance/journal-vouchers/services/journalPosting.service.js");
             await journalPostingService.postJournalVoucher(
               createdJV._id,
               resolvedCompanyId,
               resolvedWorkspaceId,
               resolvedUserId,
-              session ? { session } : {}
+              session ? { session } : {},
             );
           }
         }
       }
     } catch (suppJvErr) {
-      console.error("Failed to post journal voucher for supplier credit note:", suppJvErr);
+      console.error(
+        "Failed to post journal voucher for supplier credit note:",
+        suppJvErr,
+      );
     }
   } else if (customerId) {
     // Atomically increment customer's creditNoteBalance and lazily ensure B2C/B2B ledger account
     const updatedCustomer = await Customer.findByIdAndUpdate(
       customerId,
       { $inc: { creditNoteBalance: finalTotal } },
-      { session, new: true }
+      { session, new: true },
     );
-    if (updatedCustomer && !updatedCustomer.ledgerAccountId && !updatedCustomer.isWalkIn) {
+    if (
+      updatedCustomer &&
+      !updatedCustomer.ledgerAccountId &&
+      !updatedCustomer.isWalkIn
+    ) {
       try {
-        const { ensureCustomerLedgerAccount } = await import(
-          "../../../parties/customers/services/customerAdvance.service.js"
-        );
+        const { ensureCustomerLedgerAccount } =
+          await import("../../../parties/customers/services/customerAdvance.service.js");
         await ensureCustomerLedgerAccount(
           updatedCustomer,
           workspaceId,
           companyId,
           user?._id || null,
-          session
+          session,
         );
       } catch (cnLedgerErr) {
-        console.warn("[Credit Note] Lazy customer ledger provisioning warning:", cnLedgerErr.message);
+        console.warn(
+          "[Credit Note] Lazy customer ledger provisioning warning:",
+          cnLedgerErr.message,
+        );
       }
     }
   }
@@ -253,7 +266,7 @@ export const redeemCreditNotesForInvoice = async (
   customerId,
   amountToRedeem,
   invoice,
-  options = {}
+  options = {},
 ) => {
   const session = options.session || null;
   const user = options.user || null;
@@ -263,11 +276,18 @@ export const redeemCreditNotesForInvoice = async (
   const neededAmount = Math.round(Number(amountToRedeem) * 100) / 100;
   if (neededAmount <= 0) return { redeemedNotes: [], totalRedeemed: 0 };
 
-  const invoiceGrandTotal = invoice?.grandTotal !== undefined ? Math.round(Number(invoice.grandTotal) * 100) / 100 : null;
-  if (invoiceGrandTotal !== null && invoiceGrandTotal > 0 && neededAmount > invoiceGrandTotal + 0.01) {
+  const invoiceGrandTotal =
+    invoice?.grandTotal !== undefined
+      ? Math.round(Number(invoice.grandTotal) * 100) / 100
+      : null;
+  if (
+    invoiceGrandTotal !== null &&
+    invoiceGrandTotal > 0 &&
+    neededAmount > invoiceGrandTotal + 0.01
+  ) {
     throw new ApiError(
       400,
-      `Credit note redemption amount (₹${neededAmount.toFixed(2)}) cannot exceed invoice grand total (₹${invoiceGrandTotal.toFixed(2)})`
+      `Credit note redemption amount (₹${neededAmount.toFixed(2)}) cannot exceed invoice grand total (₹${invoiceGrandTotal.toFixed(2)})`,
     );
   }
 
@@ -280,13 +300,14 @@ export const redeemCreditNotesForInvoice = async (
     throw new ApiError(404, "Customer not found for credit note redemption");
   }
 
-  const curBal = Math.round(Number(customer.creditNoteBalance || 0) * 100) / 100;
+  const curBal =
+    Math.round(Number(customer.creditNoteBalance || 0) * 100) / 100;
   if (curBal < neededAmount - 0.01) {
     throw new ApiError(
       400,
       `Insufficient Credit Note balance. Customer has ₹${curBal.toFixed(
-        2
-      )} available, but invoice requires ₹${neededAmount.toFixed(2)}`
+        2,
+      )} available, but invoice requires ₹${neededAmount.toFixed(2)}`,
     );
   }
 
@@ -305,17 +326,30 @@ export const redeemCreditNotesForInvoice = async (
         _id: cnId,
         customerId: customer._id,
         isDeleted: false,
-        status: { $in: [CREDIT_NOTE_STATUS.ACTIVE, CREDIT_NOTE_STATUS.APPROVED, CREDIT_NOTE_STATUS.PARTIALLY_REDEEMED] },
+        status: {
+          $in: [
+            CREDIT_NOTE_STATUS.ACTIVE,
+            CREDIT_NOTE_STATUS.APPROVED,
+            CREDIT_NOTE_STATUS.PARTIALLY_REDEEMED,
+          ],
+        },
         balanceAmount: { $gte: reqAmt - 0.01 },
       }).session(session);
 
       if (!cn) {
-        throw new ApiError(400, `Selected Credit Note is invalid or has insufficient balance`);
+        throw new ApiError(
+          400,
+          `Selected Credit Note is invalid or has insufficient balance`,
+        );
       }
 
       const deduct = Math.min(Number(cn.balanceAmount), reqAmt);
-      cn.redeemedAmount = Math.round((Number(cn.redeemedAmount || 0) + deduct) * 100) / 100;
-      cn.balanceAmount = Math.max(0, Math.round((Number(cn.balanceAmount) - deduct) * 100) / 100);
+      cn.redeemedAmount =
+        Math.round((Number(cn.redeemedAmount || 0) + deduct) * 100) / 100;
+      cn.balanceAmount = Math.max(
+        0,
+        Math.round((Number(cn.balanceAmount) - deduct) * 100) / 100,
+      );
 
       if (cn.balanceAmount <= 0.001) {
         cn.status = CREDIT_NOTE_STATUS.FULLY_REDEEMED;
@@ -348,12 +382,13 @@ export const redeemCreditNotesForInvoice = async (
 
   // Path B: Automatic FIFO allocation for any remaining redemption
   if (remaining > 0.001) {
-    const activeNotes = await creditNoteRepository.findActiveCustomerCreditNotes(
-      customer._id,
-      invoice.companyId,
-      invoice.workspaceId,
-      session
-    );
+    const activeNotes =
+      await creditNoteRepository.findActiveCustomerCreditNotes(
+        customer._id,
+        invoice.companyId,
+        invoice.workspaceId,
+        session,
+      );
 
     for (const cn of activeNotes) {
       if (remaining <= 0.001) break;
@@ -361,8 +396,12 @@ export const redeemCreditNotesForInvoice = async (
       if (curNoteBal <= 0) continue;
 
       const deduct = Math.min(curNoteBal, remaining);
-      cn.redeemedAmount = Math.round((Number(cn.redeemedAmount || 0) + deduct) * 100) / 100;
-      cn.balanceAmount = Math.max(0, Math.round((curNoteBal - deduct) * 100) / 100);
+      cn.redeemedAmount =
+        Math.round((Number(cn.redeemedAmount || 0) + deduct) * 100) / 100;
+      cn.balanceAmount = Math.max(
+        0,
+        Math.round((curNoteBal - deduct) * 100) / 100,
+      );
 
       if (cn.balanceAmount <= 0.001) {
         cn.status = CREDIT_NOTE_STATUS.FULLY_REDEEMED;
@@ -396,7 +435,7 @@ export const redeemCreditNotesForInvoice = async (
   if (remaining > 0.01) {
     throw new ApiError(
       400,
-      `Could not fulfill credit note redemption. Unallocated: ₹${remaining.toFixed(2)}`
+      `Could not fulfill credit note redemption. Unallocated: ₹${remaining.toFixed(2)}`,
     );
   }
 
@@ -404,7 +443,7 @@ export const redeemCreditNotesForInvoice = async (
   await Customer.findByIdAndUpdate(
     customer._id,
     { $inc: { creditNoteBalance: -neededAmount } },
-    { session }
+    { session },
   );
 
   return {
@@ -420,7 +459,7 @@ export const revertInvoiceCreditNotes = async (
   invoiceId,
   companyId = null,
   workspaceId = null,
-  options = {}
+  options = {},
 ) => {
   const session = options.session || null;
   if (!invoiceId) return { totalRestored: 0 };
@@ -445,19 +484,23 @@ export const revertInvoiceCreditNotes = async (
   for (const cn of notesWithRedemption) {
     customerId = cn.customerId;
     const matchingRedemptions = cn.redemptions.filter(
-      (r) => String(r.invoiceId) === String(invoiceId)
+      (r) => String(r.invoiceId) === String(invoiceId),
     );
 
     for (const r of matchingRedemptions) {
       const amt = Number(r.amount || 0);
-      cn.redeemedAmount = Math.max(0, Math.round((Number(cn.redeemedAmount || 0) - amt) * 100) / 100);
-      cn.balanceAmount = Math.round((Number(cn.balanceAmount || 0) + amt) * 100) / 100;
+      cn.redeemedAmount = Math.max(
+        0,
+        Math.round((Number(cn.redeemedAmount || 0) - amt) * 100) / 100,
+      );
+      cn.balanceAmount =
+        Math.round((Number(cn.balanceAmount || 0) + amt) * 100) / 100;
       totalRestored += amt;
     }
 
     // Remove the redemptions matching this invoice
     cn.redemptions = cn.redemptions.filter(
-      (r) => String(r.invoiceId) !== String(invoiceId)
+      (r) => String(r.invoiceId) !== String(invoiceId),
     );
 
     if (cn.redeemedAmount <= 0.001) {
@@ -473,7 +516,7 @@ export const revertInvoiceCreditNotes = async (
     await Customer.findByIdAndUpdate(
       customerId,
       { $inc: { creditNoteBalance: totalRestored } },
-      { session }
+      { session },
     );
   }
 
@@ -489,7 +532,7 @@ export const cancelCreditNote = async (
   user,
   companyId,
   workspaceId,
-  options = {}
+  options = {},
 ) => {
   const session = options.session || null;
 
@@ -512,12 +555,14 @@ export const cancelCreditNote = async (
     throw new ApiError(
       400,
       `Cannot cancel Credit Note ${creditNote.creditNoteNo} because ₹${creditNote.redeemedAmount.toFixed(
-        2
-      )} has already been redeemed.`
+        2,
+      )} has already been redeemed.`,
     );
   }
 
-  const unredeemedBal = Number(creditNote.balanceAmount || creditNote.totalAmount || 0);
+  const unredeemedBal = Number(
+    creditNote.balanceAmount || creditNote.totalAmount || 0,
+  );
 
   creditNote.status = CREDIT_NOTE_STATUS.CANCELLED;
   creditNote.cancelledAt = new Date();
@@ -532,7 +577,7 @@ export const cancelCreditNote = async (
     await Customer.findByIdAndUpdate(
       creditNote.customerId,
       { $inc: { creditNoteBalance: -unredeemedBal } },
-      { session }
+      { session },
     );
   }
 
@@ -606,7 +651,10 @@ const mapPurchaseReturnCreditNoteFields = (pr, fallbackSupplier = null) => {
   };
 };
 
-const syncPurchaseReturnCreditNoteSafely = async (pr, fallbackSupplier = null) => {
+const syncPurchaseReturnCreditNoteSafely = async (
+  pr,
+  fallbackSupplier = null,
+) => {
   if (!pr?._id || !pr?.workspaceId || !pr?.creditNoteNo) return;
 
   const fieldsToSet = mapPurchaseReturnCreditNoteFields(pr, fallbackSupplier);
@@ -632,7 +680,7 @@ const syncPurchaseReturnCreditNoteSafely = async (pr, fallbackSupplier = null) =
             ...fieldsToSet,
             companyId: existingByNo.companyId || pr.companyId,
           },
-        }
+        },
       );
     }
     return;
@@ -662,7 +710,7 @@ const syncPurchaseReturnCreditNoteSafely = async (pr, fallbackSupplier = null) =
           redeemedAmount: 0,
         },
       },
-      { upsert: true }
+      { upsert: true },
     );
   } catch (err) {
     if (err?.code !== 11000) {
@@ -675,7 +723,19 @@ const syncPurchaseReturnCreditNoteSafely = async (pr, fallbackSupplier = null) =
  * Get all credit notes with filters
  */
 export const getCreditNotes = async (query = {}, options = {}) => {
-  const { workspaceId, companyId, branchId, customerId, supplierId, status, search, startDate, endDate, billingMode, partyType } = query;
+  const {
+    workspaceId,
+    companyId,
+    branchId,
+    customerId,
+    supplierId,
+    status,
+    search,
+    startDate,
+    endDate,
+    billingMode,
+    partyType,
+  } = query;
 
   // Self-heal: ensure confirmed/dispatched PurchaseReturns with creditNoteNo exist in CreditNote collection
   try {
@@ -688,7 +748,10 @@ export const getCreditNotes = async (query = {}, options = {}) => {
         status: { $ne: "CANCELLED" },
         isDeleted: false,
       })
-        .populate("supplierId", "businessName name contactPerson mobile phone gstNumber")
+        .populate(
+          "supplierId",
+          "businessName name contactPerson mobile phone gstNumber",
+        )
         .lean();
 
       for (const pr of prsToSync) {
@@ -696,7 +759,10 @@ export const getCreditNotes = async (query = {}, options = {}) => {
       }
     }
   } catch (syncErr) {
-    console.error("Self-healing sync for PurchaseReturn credit notes failed:", syncErr);
+    console.error(
+      "Self-healing sync for PurchaseReturn credit notes failed:",
+      syncErr,
+    );
   }
 
   const mongoQuery = {
@@ -762,13 +828,19 @@ export const getCreditNotes = async (query = {}, options = {}) => {
 /**
  * Get active credit notes and total balance for a customer
  */
-export const getCustomerCreditNotes = async (customerId, companyId, workspaceId) => {
+export const getCustomerCreditNotes = async (
+  customerId,
+  companyId,
+  workspaceId,
+) => {
   const customer = await Customer.findOne({
     _id: customerId,
     companyId,
     workspaceId,
     isDeleted: false,
-  }).select("name mobile customerCode creditNoteBalance advanceBalance creditOutstanding");
+  }).select(
+    "name mobile customerCode creditNoteBalance advanceBalance creditOutstanding",
+  );
 
   if (!customer) {
     throw new ApiError(404, "Customer not found");
@@ -781,7 +853,7 @@ export const getCustomerCreditNotes = async (customerId, companyId, workspaceId)
     isDeleted: false,
   })
     .select(
-      "_id creditNoteNo sourceReturnNo originalInvoiceNo issueDate createdAt status isApproved approvalNote totalAmount balanceAmount redeemedAmount"
+      "_id creditNoteNo sourceReturnNo originalInvoiceNo issueDate createdAt status isApproved approvalNote totalAmount balanceAmount redeemedAmount",
     )
     .sort({ createdAt: -1, _id: -1 })
     .lean();
@@ -791,12 +863,12 @@ export const getCustomerCreditNotes = async (customerId, companyId, workspaceId)
       (cn.status === CREDIT_NOTE_STATUS.ACTIVE ||
         cn.status === CREDIT_NOTE_STATUS.APPROVED ||
         cn.status === CREDIT_NOTE_STATUS.PARTIALLY_REDEEMED) &&
-      cn.balanceAmount > 0
+      cn.balanceAmount > 0,
   );
 
   const totalActiveBalance = activeNotes.reduce(
     (sum, cn) => sum + (Number(cn.balanceAmount) || 0),
-    0
+    0,
   );
 
   return {
@@ -814,7 +886,7 @@ export const getSupplierCreditNotes = async (
   supplierId,
   companyId,
   workspaceId,
-  queryParams = {}
+  queryParams = {},
 ) => {
   const Supplier = mongoose.model("Supplier");
   const supplier = await Supplier.findOne({
@@ -843,7 +915,10 @@ export const getSupplierCreditNotes = async (
         status: { $ne: "CANCELLED" },
         isDeleted: false,
       })
-        .populate("supplierId", "businessName name contactPerson mobile phone gstNumber")
+        .populate(
+          "supplierId",
+          "businessName name contactPerson mobile phone gstNumber",
+        )
         .lean();
 
       for (const pr of prsToSync) {
@@ -860,7 +935,15 @@ export const getSupplierCreditNotes = async (
     companyId: new mongoose.Types.ObjectId(companyId),
     workspaceId: new mongoose.Types.ObjectId(workspaceId),
     isDeleted: false,
-    status: { $nin: [CREDIT_NOTE_STATUS.CANCELLED, CREDIT_NOTE_STATUS.FULLY_REDEEMED, CREDIT_NOTE_STATUS.REDEEMED, "FULLY_REDEEMED", "REDEEMED"] },
+    status: {
+      $nin: [
+        CREDIT_NOTE_STATUS.CANCELLED,
+        CREDIT_NOTE_STATUS.FULLY_REDEEMED,
+        CREDIT_NOTE_STATUS.REDEEMED,
+        "FULLY_REDEEMED",
+        "REDEEMED",
+      ],
+    },
     balanceAmount: { $gt: 0.001 },
   };
 
@@ -875,7 +958,12 @@ export const getSupplierCreditNotes = async (
         approved: {
           $sum: {
             $cond: [
-              { $or: [{ $eq: ["$isApproved", true] }, { $eq: ["$status", CREDIT_NOTE_STATUS.APPROVED] }] },
+              {
+                $or: [
+                  { $eq: ["$isApproved", true] },
+                  { $eq: ["$status", CREDIT_NOTE_STATUS.APPROVED] },
+                ],
+              },
               1,
               0,
             ],
@@ -897,7 +985,11 @@ export const getSupplierCreditNotes = async (
         },
         partiallyRedeemed: {
           $sum: {
-            $cond: [{ $eq: ["$status", CREDIT_NOTE_STATUS.PARTIALLY_REDEEMED] }, 1, 0],
+            $cond: [
+              { $eq: ["$status", CREDIT_NOTE_STATUS.PARTIALLY_REDEEMED] },
+              1,
+              0,
+            ],
           },
         },
       },
@@ -918,7 +1010,15 @@ export const getSupplierCreditNotes = async (
     companyId,
     workspaceId,
     isDeleted: false,
-    status: { $nin: [CREDIT_NOTE_STATUS.CANCELLED, CREDIT_NOTE_STATUS.FULLY_REDEEMED, CREDIT_NOTE_STATUS.REDEEMED, "FULLY_REDEEMED", "REDEEMED"] },
+    status: {
+      $nin: [
+        CREDIT_NOTE_STATUS.CANCELLED,
+        CREDIT_NOTE_STATUS.FULLY_REDEEMED,
+        CREDIT_NOTE_STATUS.REDEEMED,
+        "FULLY_REDEEMED",
+        "REDEEMED",
+      ],
+    },
     balanceAmount: { $gt: 0.001 },
   };
 
@@ -966,7 +1066,7 @@ export const getSupplierCreditNotes = async (
   const [creditNotes, totalFiltered] = await Promise.all([
     CreditNote.find(mongoQuery)
       .select(
-        "_id creditNoteNo sourceReturnNo issueDate createdAt status isApproved approvalNote totalAmount balanceAmount redeemedAmount"
+        "_id creditNoteNo sourceReturnNo issueDate createdAt status isApproved approvalNote totalAmount balanceAmount redeemedAmount",
       )
       .sort({ createdAt: -1, _id: -1 })
       .skip(skip)
@@ -982,7 +1082,8 @@ export const getSupplierCreditNotes = async (
     supplier,
     creditNotes,
     activeNotes: creditNotes,
-    totalActiveBalance: Math.round(Number(stats.totalActiveBalance || 0) * 100) / 100,
+    totalActiveBalance:
+      Math.round(Number(stats.totalActiveBalance || 0) * 100) / 100,
     pagination: {
       page,
       limit,
@@ -1003,7 +1104,11 @@ export const getSupplierCreditNotes = async (
  * Get single Credit Note by ID or Number
  */
 export const getCreditNoteById = async (idOrNo, companyId, workspaceId) => {
-  const cn = await creditNoteRepository.findCreditNoteById(idOrNo, companyId, workspaceId);
+  const cn = await creditNoteRepository.findCreditNoteById(
+    idOrNo,
+    companyId,
+    workspaceId,
+  );
   if (!cn) {
     throw new ApiError(404, "Credit Note not found");
   }
@@ -1012,7 +1117,10 @@ export const getCreditNoteById = async (idOrNo, companyId, workspaceId) => {
   const cnObj = cn.toObject ? cn.toObject() : cn;
 
   // Enrich items with batch & expiry from source PurchaseReturn if missing
-  if (cnObj.source === CREDIT_NOTE_SOURCE.PURCHASE_RETURN && cnObj.sourceReturnId) {
+  if (
+    cnObj.source === CREDIT_NOTE_SOURCE.PURCHASE_RETURN &&
+    cnObj.sourceReturnId
+  ) {
     try {
       const PurchaseReturnModel = mongoose.models.PurchaseReturn;
       if (PurchaseReturnModel) {
@@ -1021,7 +1129,8 @@ export const getCreditNoteById = async (idOrNo, companyId, workspaceId) => {
         if (pr && Array.isArray(pr.items) && pr.items.length > 0) {
           cnObj.items = (cnObj.items || []).map((it, idx) => {
             const idxMatch =
-              pr.items[idx] && String(pr.items[idx].productId) === String(it.productId)
+              pr.items[idx] &&
+              String(pr.items[idx].productId) === String(it.productId)
                 ? pr.items[idx]
                 : null;
             const matchedPrItem =
@@ -1029,31 +1138,46 @@ export const getCreditNoteById = async (idOrNo, companyId, workspaceId) => {
               pr.items.find(
                 (p) =>
                   String(p.productId) === String(it.productId) &&
-                  String(p.batchNo || "").trim() === String(it.batchNo || "").trim()
+                  String(p.batchNo || "").trim() ===
+                    String(it.batchNo || "").trim(),
               ) ||
-              pr.items.find((p) => String(p.productId) === String(it.productId)) ||
+              pr.items.find(
+                (p) => String(p.productId) === String(it.productId),
+              ) ||
               pr.items[idx] ||
               pr.items[0];
             return {
               ...it,
               batchNo: it.batchNo || matchedPrItem?.batchNo || "",
-              batchNumber: it.batchNumber || it.batchNo || matchedPrItem?.batchNo || "",
+              batchNumber:
+                it.batchNumber || it.batchNo || matchedPrItem?.batchNo || "",
               batch: it.batch || it.batchNo || matchedPrItem?.batchNo || "",
               expiry: it.expiry || matchedPrItem?.expiry || "",
-              expiryDate: it.expiryDate || it.expiry || matchedPrItem?.expiry || "",
-              purchaseBillNo: it.purchaseBillNo || matchedPrItem?.purchaseBillNo || "",
+              expiryDate:
+                it.expiryDate || it.expiry || matchedPrItem?.expiry || "",
+              purchaseBillNo:
+                it.purchaseBillNo || matchedPrItem?.purchaseBillNo || "",
               sourceBin: it.sourceBin || matchedPrItem?.sourceBin || "",
-              schemeDiscountPct: Number(it.schemeDiscountPct ?? matchedPrItem?.schemeDiscountPct ?? 0),
-              discountPct: Number(it.discountPct ?? matchedPrItem?.discountPct ?? 0),
+              schemeDiscountPct: Number(
+                it.schemeDiscountPct ?? matchedPrItem?.schemeDiscountPct ?? 0,
+              ),
+              discountPct: Number(
+                it.discountPct ?? matchedPrItem?.discountPct ?? 0,
+              ),
               conditionDiscountPct: Number(
-                it.conditionDiscountPct ?? matchedPrItem?.conditionDiscountPct ?? 0
+                it.conditionDiscountPct ??
+                  matchedPrItem?.conditionDiscountPct ??
+                  0,
               ),
             };
           });
         }
       }
     } catch (enrichErr) {
-      console.warn("Could not enrich credit note items from PurchaseReturn:", enrichErr);
+      console.warn(
+        "Could not enrich credit note items from PurchaseReturn:",
+        enrichErr,
+      );
     }
   }
 
@@ -1063,7 +1187,11 @@ export const getCreditNoteById = async (idOrNo, companyId, workspaceId) => {
 /**
  * Summary stats for credit notes dashboard
  */
-export const getCreditNoteSummaryStats = async (companyId, workspaceId, branchId = null) => {
+export const getCreditNoteSummaryStats = async (
+  companyId,
+  workspaceId,
+  branchId = null,
+) => {
   const match = {
     workspaceId: new mongoose.Types.ObjectId(workspaceId),
     companyId: new mongoose.Types.ObjectId(companyId),
@@ -1125,8 +1253,10 @@ export const getCreditNoteSummaryStats = async (companyId, workspaceId, branchId
   return {
     totalIssuedCount: stats?.totalIssuedCount || 0,
     totalIssuedAmount: Math.round((stats?.totalIssuedAmount || 0) * 100) / 100,
-    totalRedeemedAmount: Math.round((stats?.totalRedeemedAmount || 0) * 100) / 100,
-    totalActiveBalance: Math.round((stats?.totalActiveBalance || 0) * 100) / 100,
+    totalRedeemedAmount:
+      Math.round((stats?.totalRedeemedAmount || 0) * 100) / 100,
+    totalActiveBalance:
+      Math.round((stats?.totalActiveBalance || 0) * 100) / 100,
     activeCount: stats?.activeCount || 0,
   };
 };
@@ -1142,4 +1272,3 @@ export default {
   getCreditNoteById,
   getCreditNoteSummaryStats,
 };
-
