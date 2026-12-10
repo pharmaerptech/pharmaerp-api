@@ -333,12 +333,16 @@ creditNoteSchema.pre("save", function () {
     } else if (bal < tot) {
       this.status = CREDIT_NOTE_STATUS.PARTIALLY_REDEEMED;
     } else {
-      this.status = CREDIT_NOTE_STATUS.ACTIVE;
+      this.status = (this.isApproved || this.status === CREDIT_NOTE_STATUS.APPROVED)
+        ? CREDIT_NOTE_STATUS.APPROVED
+        : CREDIT_NOTE_STATUS.ACTIVE;
     }
   }
 });
 
 creditNoteSchema.index({ workspaceId: 1, creditNoteNo: 1 }, { unique: true });
+creditNoteSchema.index({ workspaceId: 1, companyId: 1, branchId: 1, createdAt: -1 });
+creditNoteSchema.index({ workspaceId: 1, createdAt: -1 });
 creditNoteSchema.index({ workspaceId: 1, companyId: 1, branchId: 1, issueDate: -1 });
 creditNoteSchema.index({ workspaceId: 1, customerId: 1, status: 1 });
 creditNoteSchema.index({ workspaceId: 1, supplierId: 1, status: 1 });

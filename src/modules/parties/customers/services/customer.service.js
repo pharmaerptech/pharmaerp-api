@@ -8,6 +8,7 @@ import mongoose from "mongoose";
 import ApiError from "../../../../utils/ApiError.js";
 import customerRepository from "../repositories/customer.repository.js";
 import branchRepository from "../../../organization/branches/repositories/branch.repository.js";
+import memberAccessService from "../../../core/access-control/services/memberAccess.service.js";
 import gstLedgerRepository from "../../../finance/gst-ledger/repositories/gstLedger.repository.js";
 import financialPeriodRepository from "../../../finance/financial-periods/repositories/financialPeriod.repository.js";
 import {
@@ -35,6 +36,43 @@ import CustomerCreditTransaction from "../models/customerCreditTransaction.model
 import SharedContactGroup from "../models/sharedContactGroup.model.js";
 import CustomerRelationship, { CONFIRMATION_STATUS } from "../models/customerRelationship.model.js";
 import { getReciprocalRelation } from "../helpers/phoneNormalizer.js";
+
+const resolveCustomerCompanyId = (customer, companyId) => {
+  const raw = companyId || customer?.companyId?._id || customer?.companyId || null;
+  return raw ? String(raw) : null;
+};
+
+const findAuthorizedCustomer = async ({
+  customerId,
+  companyId,
+  workspaceId,
+  userId = null,
+}) => {
+  const customer = await customerRepository.findCustomerByIdCompanyAndWorkspace(
+    customerId,
+    companyId,
+    workspaceId,
+  );
+
+  if (!customer) {
+    throw new ApiError(404, "Customer not found");
+  }
+
+  const resolvedCompanyId = resolveCustomerCompanyId(customer, companyId);
+
+  if (!companyId && userId && resolvedCompanyId) {
+    const hasAccess = await memberAccessService.hasCompanyAccess(
+      workspaceId,
+      userId,
+      resolvedCompanyId,
+    );
+    if (!hasAccess) {
+      throw new ApiError(403, "You do not have access to this company");
+    }
+  }
+
+  return { customer, resolvedCompanyId };
+};
 
 const findOrCreateWalkInCustomer = async (workspaceId, companyId, userId = null, options = {}) => {
   const session = options.session || null;
@@ -456,24 +494,20 @@ const getCustomers = async (workspaceId, companyId, query = {}) => {
 };
 
 const getCustomerById = async (customerId, companyId, workspaceId) => {
-  const customer = await customerRepository.findCustomerByIdCompanyAndWorkspace(
+  const { customer, resolvedCompanyId } = await findAuthorizedCustomer({
     customerId,
     companyId,
     workspaceId,
-  );
-
-  if (!customer) {
-    throw new ApiError(404, "Customer not found");
-  }
+  });
 
   const safeCustomer = customer.toSafeObject();
 
   try {
     const [advanceBalance, pendingCredits] = await Promise.all([
-      customerAdvanceService.getAdvanceBalance(customerId, companyId, workspaceId),
+      customerAdvanceService.getAdvanceBalance(customerId, resolvedCompanyId, workspaceId),
       CustomerCreditTransaction.find({
         customerId,
-        companyId,
+        companyId: resolvedCompanyId,
         workspaceId,
         status: { $in: ["PENDING", "PARTIAL"] },
       }).select("balanceDue dueDate").lean(),
@@ -508,7 +542,7 @@ const getCustomerById = async (customerId, companyId, workspaceId) => {
       const group = await SharedContactGroup.findOne({
         _id: safeCustomer.sharedContactGroupId,
         workspaceId,
-        companyId,
+        companyId: resolvedCompanyId,
       }).lean();
 
       if (group && Array.isArray(group.members) && group.members.length > 0) {
@@ -521,14 +555,14 @@ const getCustomerById = async (customerId, companyId, workspaceId) => {
           Customer.find({
             _id: { $in: memberCustomerIds },
             workspaceId,
-            companyId,
+            companyId: resolvedCompanyId,
             isDeleted: false,
           })
             .select("_id customerCode name mobile gender")
             .lean(),
           CustomerRelationship.find({
             workspaceId,
-            companyId,
+            companyId: resolvedCompanyId,
             sourceCustomerId: customer._id,
             targetCustomerId: { $in: memberCustomerIds },
           }).lean(),
@@ -978,20 +1012,17 @@ const updateCustomer = async (
   userId,
   payload,
 ) => {
-  const customer = await customerRepository.findCustomerByIdCompanyAndWorkspace(
+  const { customer, resolvedCompanyId } = await findAuthorizedCustomer({
     customerId,
     companyId,
     workspaceId,
-  );
-
-  if (!customer) {
-    throw new ApiError(404, "Customer not found");
-  }
+    userId,
+  });
 
   if (payload.branchId) {
     const branch = await branchRepository.findBranchByIdAndCompany(
       payload.branchId,
-      companyId,
+      resolvedCompanyId,
     );
     if (!branch) {
       throw new ApiError(404, "Branch not found under this company");
@@ -1001,7 +1032,7 @@ const updateCustomer = async (
   if (payload.customerCode && payload.customerCode !== customer.customerCode) {
     const existing = await customerRepository.findCustomerByCode(
       payload.customerCode,
-      companyId,
+      resolvedCompanyId,
     );
     if (existing && existing._id.toString() !== customer._id.toString()) {
       throw new ApiError(400, "Customer with this code already exists");
@@ -1130,22 +1161,19 @@ const updateCustomer = async (
 };
 
 const deleteCustomer = async (customerId, companyId, workspaceId, userId) => {
-  const existing = await customerRepository.findCustomerByIdCompanyAndWorkspace(
+  const { customer: existing, resolvedCompanyId } = await findAuthorizedCustomer({
     customerId,
     companyId,
     workspaceId,
-  );
-
-  if (!existing) {
-    throw new ApiError(404, "Customer not found");
-  }
+    userId,
+  });
 
   if (existing.isWalkIn || existing.isSystemCustomer) {
     throw new ApiError(400, "System Walk-in Customer cannot be deleted.");
   }
   const customer = await customerRepository.deleteCustomerById(
     customerId,
-    companyId,
+    resolvedCompanyId,
     workspaceId,
     userId,
   );
@@ -1165,6 +1193,7 @@ const deleteCustomer = async (customerId, companyId, workspaceId, userId) => {
 
 const getCustomerLedger = async (customerId, companyId, workspaceId, query = {}) => {
   const customer = await getCustomerById(customerId, companyId, workspaceId);
+  const resolvedCompanyId = resolveCustomerCompanyId(customer, companyId);
 
   if (!customer.ledgerAccountId) {
     return [];
@@ -1172,7 +1201,7 @@ const getCustomerLedger = async (customerId, companyId, workspaceId, query = {})
 
   const ledgerResult = await ledgerService.getLedger(
     workspaceId,
-    companyId,
+    resolvedCompanyId,
     { 
       accountId: customer.ledgerAccountId, 
       sort: query.sort || { updatedAt: -1, createdAt: -1, _id: -1 },

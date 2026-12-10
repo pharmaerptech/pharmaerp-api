@@ -338,6 +338,10 @@ describe("Task 4: Sales COGS <-> INVENTORY-STOCK & Sales Return Full Accounting"
   it("purchaseReturnService.syncInterCompanyDestinationLedger also posts DR INVENTORY-STOCK / CR COGS in destination company", async () => {
     mockAccounts();
 
+    jest.spyOn(JournalVoucher, "findOne").mockReturnValue({
+      select: jest.fn().mockReturnThis(),
+      lean: jest.fn().mockResolvedValue(null),
+    });
     jest.spyOn(Company, "findById").mockReturnValue({
       select: jest.fn().mockReturnThis(),
       lean: jest.fn().mockResolvedValue({ _id: companyId, name: "Origin Pharmacy", gstin: "" }),

@@ -3,6 +3,7 @@ import crypto from "crypto";
 import ApiError from "../../../../utils/ApiError.js";
 import supplierRepository from "../repositories/supplier.repository.js";
 import branchRepository from "../../../organization/branches/repositories/branch.repository.js";
+import memberAccessService from "../../../core/access-control/services/memberAccess.service.js";
 import { SUPPLIER_STATUS } from "../constants/supplier.constant.js";
 import ledgerService from "../../../finance/ledger/services/ledger.service.js";
 import ledgerRepository from "../../../finance/ledger/repositories/ledger.repository.js";
@@ -11,6 +12,43 @@ import purchaseBillRepository from "../../../catalog/purchase-bills/repositories
 import Ledger from "../../../finance/ledger/models/ledger.model.js";
 import * as xlsx from "xlsx";
 import { previewOutstandingImport, confirmOutstandingImport } from "./supplierOutstandingImport.service.js";
+
+const resolveSupplierCompanyId = (supplier, companyId) => {
+  const raw = companyId || supplier?.companyId?._id || supplier?.companyId || null;
+  return raw ? String(raw) : null;
+};
+
+const findAuthorizedSupplier = async ({
+  supplierId,
+  companyId,
+  workspaceId,
+  userId = null,
+}) => {
+  const supplier = await supplierRepository.findSupplierByIdCompanyAndWorkspace(
+    supplierId,
+    companyId,
+    workspaceId,
+  );
+
+  if (!supplier) {
+    throw new ApiError(404, "Supplier not found");
+  }
+
+  const resolvedCompanyId = resolveSupplierCompanyId(supplier, companyId);
+
+  if (!companyId && userId && resolvedCompanyId) {
+    const hasAccess = await memberAccessService.hasCompanyAccess(
+      workspaceId,
+      userId,
+      resolvedCompanyId,
+    );
+    if (!hasAccess) {
+      throw new ApiError(403, "You do not have access to this company");
+    }
+  }
+
+  return { supplier, resolvedCompanyId };
+};
 
 const createSupplier = async (workspaceId, companyId, userId, payload) => {
   const {
@@ -253,35 +291,6 @@ export const computeSupplierOutstanding = async (
     };
   }
 
-  // Self-heal: Check if any dispatched purchase returns for this supplier are missing ledger sync
-  try {
-    const PurchaseReturn = mongoose.model("PurchaseReturn");
-    const unsyncedReturns = await PurchaseReturn.find({
-      workspaceId: new mongoose.Types.ObjectId(workspaceId),
-      companyId: new mongoose.Types.ObjectId(companyId),
-      $or: [
-        { supplierId: supplier._id },
-        { "shippingDetails.destinationSupplierId": supplier._id },
-      ],
-      "shippingDetails.transitStatus": { $in: ["IN_TRANSIT", "DELIVERED", "DISPATCHED"] },
-      $or: [
-        { journalVoucherId: null },
-        { journalVoucherId: { $exists: false } },
-      ],
-    }).lean();
-
-    if (unsyncedReturns.length > 0) {
-      const { syncPurchaseReturnLedger } = await import(
-        "../../../catalog/purchase-returns/services/purchaseReturn.service.js"
-      );
-      for (const ret of unsyncedReturns) {
-        await syncPurchaseReturnLedger(ret, ret.creditNoteNo);
-      }
-    }
-  } catch (healErr) {
-    console.warn("Self-healing supplier ledger sync in outstanding computation warning:", healErr?.message);
-  }
-
   const aggregate = await Ledger.aggregate([
     {
       $match: {
@@ -346,8 +355,9 @@ const getSuppliers = async (workspaceId, companyId, query = {}) => {
   const populatedSuppliers = await Promise.all(
     result.suppliers.map(async (s) => {
       const obj = s.toSafeObject();
+      const resolvedCompanyId = resolveSupplierCompanyId(s, companyId);
       try {
-        const outstanding = await computeSupplierOutstanding(s, companyId, workspaceId);
+        const outstanding = await computeSupplierOutstanding(s, resolvedCompanyId, workspaceId);
         return {
           ...obj,
           outstandingAmount: outstanding.outstandingAmount,
@@ -369,19 +379,15 @@ const getSuppliers = async (workspaceId, companyId, query = {}) => {
 };
 
 const getSupplierById = async (supplierId, companyId, workspaceId) => {
-  const supplier = await supplierRepository.findSupplierByIdCompanyAndWorkspace(
+  const { supplier, resolvedCompanyId } = await findAuthorizedSupplier({
     supplierId,
     companyId,
     workspaceId,
-  );
-
-  if (!supplier) {
-    throw new ApiError(404, "Supplier not found");
-  }
+  });
 
   if (!supplier.ledgerAccountId) {
     try {
-      await ensureSupplierLedgerAccount(supplier, companyId, workspaceId);
+      await ensureSupplierLedgerAccount(supplier, resolvedCompanyId, workspaceId);
     } catch (e) {
       console.warn("Failed to auto-resolve supplier ledger account:", e?.message);
     }
@@ -389,7 +395,7 @@ const getSupplierById = async (supplierId, companyId, workspaceId) => {
 
   const safe = supplier.toSafeObject();
   try {
-    const outstanding = await computeSupplierOutstanding(supplier, companyId, workspaceId);
+    const outstanding = await computeSupplierOutstanding(supplier, resolvedCompanyId, workspaceId);
     safe.outstandingAmount = outstanding.outstandingAmount;
     safe.balanceType = outstanding.balanceType;
   } catch (err) {
@@ -407,20 +413,17 @@ const updateSupplier = async (
   userId,
   payload,
 ) => {
-  const supplier = await supplierRepository.findSupplierByIdCompanyAndWorkspace(
+  const { supplier, resolvedCompanyId } = await findAuthorizedSupplier({
     supplierId,
     companyId,
     workspaceId,
-  );
-
-  if (!supplier) {
-    throw new ApiError(404, "Supplier not found");
-  }
+    userId,
+  });
 
   if (payload.branchId) {
     const branch = await branchRepository.findBranchByIdAndCompany(
       payload.branchId,
-      companyId,
+      resolvedCompanyId,
     );
     if (!branch) {
       throw new ApiError(404, "Branch not found under this company");
@@ -468,9 +471,16 @@ const updateSupplier = async (
 };
 
 const deleteSupplier = async (supplierId, companyId, workspaceId, userId) => {
-  const supplier = await supplierRepository.deleteSupplierById(
+  const { resolvedCompanyId } = await findAuthorizedSupplier({
     supplierId,
     companyId,
+    workspaceId,
+    userId,
+  });
+
+  const supplier = await supplierRepository.deleteSupplierById(
+    supplierId,
+    resolvedCompanyId,
     workspaceId,
     userId,
   );
@@ -490,19 +500,15 @@ const deleteSupplier = async (supplierId, companyId, workspaceId, userId) => {
 
 const getSupplierLedger = async (supplierId, companyId, workspaceId, query = {}) => {
   console.log("Fetching ledger for supplier:", supplierId);
-  const supplier = await supplierRepository.findSupplierByIdCompanyAndWorkspace(
+  const { supplier, resolvedCompanyId } = await findAuthorizedSupplier({
     supplierId,
     companyId,
     workspaceId,
-  );
-
-  if (!supplier) {
-    throw new ApiError(404, "Supplier not found");
-  }
+  });
 
   if (!supplier.ledgerAccountId) {
     try {
-      await ensureSupplierLedgerAccount(supplier, companyId, workspaceId);
+      await ensureSupplierLedgerAccount(supplier, resolvedCompanyId, workspaceId);
     } catch (e) {
       console.warn("Failed to auto-resolve supplier ledger account:", e?.message);
     }
@@ -515,7 +521,7 @@ const getSupplierLedger = async (supplierId, companyId, workspaceId, query = {})
 
   console.log("Supplier ledgerAccountId:", supplier.ledgerAccountId);
   
-  const ledgerData = await ledgerService.getLedger(workspaceId, companyId, {
+  const ledgerData = await ledgerService.getLedger(workspaceId, resolvedCompanyId, {
     accountId: supplier.ledgerAccountId,
     ...query,
   });
@@ -534,36 +540,33 @@ const getSupplierLedger = async (supplierId, companyId, workspaceId, query = {})
 };
 
 const getSupplierOutstanding = async (supplierId, companyId, workspaceId) => {
-  const supplier = await supplierRepository.findSupplierByIdCompanyAndWorkspace(
+  const { supplier, resolvedCompanyId } = await findAuthorizedSupplier({
     supplierId,
     companyId,
     workspaceId,
-  );
-
-  if (!supplier) {
-    throw new ApiError(404, "Supplier not found");
-  }
+  });
 
   if (!supplier.ledgerAccountId) {
     try {
-      await ensureSupplierLedgerAccount(supplier, companyId, workspaceId);
+      await ensureSupplierLedgerAccount(supplier, resolvedCompanyId, workspaceId);
     } catch (e) {
       console.warn("Failed to auto-resolve supplier ledger account:", e?.message);
     }
   }
 
-  return computeSupplierOutstanding(supplier, companyId, workspaceId);
+  return computeSupplierOutstanding(supplier, resolvedCompanyId, workspaceId);
 };
 
 const getSupplierPurchases = async (supplierId, companyId, workspaceId, query = {}) => {
-  await getSupplierById(supplierId, companyId, workspaceId); // Validate supplier
+  const supplier = await getSupplierById(supplierId, companyId, workspaceId); // Validate supplier
+  const resolvedCompanyId = resolveSupplierCompanyId(supplier, companyId);
 
   const { page, limit, sort, ...filters } = query;
   filters.supplierId = supplierId;
 
   const result = await purchaseBillRepository.getPurchaseBills(
     workspaceId,
-    companyId,
+    resolvedCompanyId,
     filters,
     { page, limit, sort }
   );

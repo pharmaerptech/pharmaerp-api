@@ -10,6 +10,7 @@ import {
   listCreditNotes,
   getCreditNoteById,
   getCustomerCreditNotes,
+  getSupplierCreditNotes,
   issueManualCreditNote,
   cancelCreditNote,
   getCreditNoteSummaryStats,
@@ -18,6 +19,8 @@ import {
 import {
   creditNoteIdParamSchema,
   customerIdParamSchema,
+  supplierIdParamSchema,
+  supplierCreditNotesQuerySchema,
   queryCreditNotesSchema,
   createManualCreditNoteSchema,
   cancelCreditNoteSchema,
@@ -47,6 +50,13 @@ router.get(
   "/customer/:customerId",
   validate(customerIdParamSchema, "params"),
   getCustomerCreditNotes
+);
+
+router.get(
+  "/supplier/:supplierId",
+  validate(supplierIdParamSchema, "params"),
+  validate(supplierCreditNotesQuerySchema, "query"),
+  getSupplierCreditNotes
 );
 
 router.get(

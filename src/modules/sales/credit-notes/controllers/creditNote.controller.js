@@ -24,6 +24,8 @@ export const listCreditNotes = asyncHandler(async (req, res) => {
     companyId: req.companyId,
     branchId,
     customerId: req.query.customerId,
+    supplierId: req.query.supplierId,
+    partyType: req.query.partyType,
     status: req.query.status,
     search: req.query.search,
     startDate: req.query.startDate,
@@ -34,7 +36,9 @@ export const listCreditNotes = asyncHandler(async (req, res) => {
   const options = { page, limit };
   if (req.query.sortBy) {
     const order = req.query.sortOrder === "asc" ? 1 : -1;
-    options.sort = { [req.query.sortBy]: order };
+    options.sort = { [req.query.sortBy]: order, _id: -1 };
+  } else {
+    options.sort = { createdAt: -1, _id: -1 };
   }
 
   const result = await creditNoteService.getCreditNotes(query, options);
@@ -74,6 +78,24 @@ export const getCustomerCreditNotes = asyncHandler(async (req, res) => {
   return res
     .status(200)
     .json(new ApiResponse(200, "Customer credit notes retrieved successfully", result));
+});
+
+/**
+ * Get active credit notes and total balance for a supplier
+ */
+export const getSupplierCreditNotes = asyncHandler(async (req, res) => {
+  const supplierId = req.params.supplierId;
+
+  const result = await creditNoteService.getSupplierCreditNotes(
+    supplierId,
+    req.companyId,
+    req.workspaceId,
+    req.query
+  );
+
+  return res
+    .status(200)
+    .json(new ApiResponse(200, "Supplier credit notes retrieved successfully", result));
 });
 
 /**
@@ -151,6 +173,7 @@ export default {
   listCreditNotes,
   getCreditNoteById,
   getCustomerCreditNotes,
+  getSupplierCreditNotes,
   issueManualCreditNote,
   cancelCreditNote,
   getCreditNoteSummaryStats,

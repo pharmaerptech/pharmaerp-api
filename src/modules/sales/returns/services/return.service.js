@@ -716,7 +716,7 @@ const recordCustomerReturn = async (
           { invoiceNo: { $regex: `^${finalReturnPrefix}` } },
         ],
       })
-        .sort({ date: -1, createdAt: -1 })
+        .sort({ createdAt: -1, date: -1 })
         .session(session);
 
       const lastRetNum = lastReturnDoc?.returnNo || lastReturnDoc?.invoiceNo;
@@ -1025,11 +1025,15 @@ const recordCustomerReturn = async (
     }
 
     // 6. Build and save Sales Return Document in dedicated collection
-    const customerGstinEarly = (customer?.gstNumber || customer?.gstin || returnData.customerGstin || "").trim().toUpperCase();
-    const customerHasValidGstEarly = customerGstinEarly.length >= 15 && /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(customerGstinEarly);
-    let resolvedReturnBillingMode = returnData.billingMode || "B2C";
-    if (String(resolvedReturnBillingMode).toUpperCase() === "B2B" && !customerHasValidGstEarly) {
-      resolvedReturnBillingMode = "B2C";
+    const isCustomerB2B =
+      Boolean(customer?.isB2B) ||
+      String(customer?.customerType || "").toUpperCase() === "B2B";
+
+    let resolvedReturnBillingMode = "B2C";
+    if (returnData.billingMode) {
+      resolvedReturnBillingMode = String(returnData.billingMode).toUpperCase() === "B2B" ? "B2B" : returnData.billingMode;
+    } else if (isCustomerB2B) {
+      resolvedReturnBillingMode = "B2B";
     }
 
     const newReturnBill = {
@@ -1633,16 +1637,53 @@ export const projectPurchaseReturnToSalesReturn = async (pr, companyId, workspac
     };
   }
 
-  // 3. Resolve Original Sale Bill in current company
+  // 3. Resolve Original Sale Bill in current company (prefer PurchaseBill.originSaleInvoiceId, then invoiceNo)
   let originalInvoiceNo = "—";
   let originalInvoiceId = null;
+
+  const candidatePbIds = [
+    ...new Set(
+      (pr.items || [])
+        .map((it) => it?.purchaseBillId?._id || it?.purchaseBillId)
+        .filter((id) => id && mongoose.Types.ObjectId.isValid(id))
+        .map((id) => String(id))
+    ),
+  ];
+
+  if (candidatePbIds.length > 0 && isDbConnected && mongoose.models?.PurchaseBill) {
+    try {
+      const originBills = await mongoose.models.PurchaseBill.find({
+        _id: { $in: candidatePbIds },
+      })
+        .select("originSaleInvoiceId supplierInvoiceNo")
+        .lean();
+      const saleInvIds = (originBills || [])
+        .map((b) => b?.originSaleInvoiceId)
+        .filter((id) => id && mongoose.Types.ObjectId.isValid(id));
+      if (saleInvIds.length > 0) {
+        const linkedSaleInv = await SalesInvoice.findOne({
+          _id: { $in: saleInvIds },
+          companyId: new mongoose.Types.ObjectId(companyId),
+          isDeleted: { $ne: true },
+        })
+          .select("_id invoiceNo")
+          .lean();
+        if (linkedSaleInv) {
+          originalInvoiceNo = linkedSaleInv.invoiceNo;
+          originalInvoiceId = linkedSaleInv._id;
+        }
+      }
+    } catch {
+      // fallback to invoiceNo lookup below
+    }
+  }
 
   const candidateInvoiceNos = new Set();
   (pr.items || []).forEach((it) => {
     if (it.purchaseBillNo) candidateInvoiceNos.add(it.purchaseBillNo.trim());
   });
 
-  if (candidateInvoiceNos.size > 0 && isDbConnected) {
+  if (!originalInvoiceId && candidateInvoiceNos.size > 0 && isDbConnected) {
     try {
       const invRegexes = Array.from(candidateInvoiceNos).map(
         (n) => new RegExp(`^${escapeRegex(n)}$`, "i")
@@ -1761,8 +1802,10 @@ export const projectPurchaseReturnToSalesReturn = async (pr, companyId, workspac
       quantity: it.returnQty,
       rate: it.rate,
       price: it.rate,
-      discount: it.discountPct || 0,
-      discountPct: it.discountPct || 0,
+      schemeDiscountPct: Number(it.schemeDiscountPct || 0),
+      discount: Number(it.discountPct || 0),
+      discountPct: Number(it.discountPct || 0),
+      conditionDiscountPct: Number(it.conditionDiscountPct || 0),
       gstRate: it.gstPct || 0,
       gstPct: it.gstPct || 0,
       taxableAmount: it.taxableAmount,
@@ -2045,7 +2088,20 @@ const getAllCustomerReturns = async (companyId, workspaceId, filters = {}, pagin
 
   const query = { $and: andConditions };
 
-  const result = await salesReturnRepository.findSalesReturns(query, { page, limit, isSummary: true });
+  const sort = {};
+  if (pagination.sortBy) {
+    sort[pagination.sortBy] = pagination.sortOrder === "asc" ? 1 : -1;
+  } else {
+    sort.createdAt = -1;
+    sort.date = -1;
+  }
+
+  const result = await salesReturnRepository.findSalesReturns(query, {
+    page,
+    limit,
+    sort,
+    isSummary: true,
+  });
 
   // If no records found in dedicated sales_returns and first page, fallback to legacy SalesInvoice returns with matching query
   if (result.returns.length === 0 && page === 1) {
@@ -2159,7 +2215,7 @@ const getAllCustomerReturns = async (companyId, workspaceId, filters = {}, pagin
         )
         .populate("customerId", "name mobile phone customerCode gstNumber")
         .populate("doctorId", "name doctorCode specialty")
-        .sort({ date: -1, createdAt: -1 })
+        .sort({ createdAt: -1, date: -1 })
         .limit(limit)
         .lean(),
       SalesInvoice.countDocuments(legacyQuery),
@@ -2175,8 +2231,14 @@ const getAllCustomerReturns = async (companyId, workspaceId, filters = {}, pagin
               : null;
             if (itOrig) origNo = itOrig.originalInvoiceNo;
           }
+          const resolvedCreatedAt =
+            r.createdAt ||
+            (r._id && String(r._id).length === 24
+              ? new Date(parseInt(String(r._id).substring(0, 8), 16) * 1000)
+              : r.date);
           return {
             ...r,
+            createdAt: resolvedCreatedAt,
             returnNo: r.returnNo || r.invoiceNo,
             originalInvoiceNo: origNo || r.originalInvoiceNo || "—",
           };
@@ -2199,8 +2261,14 @@ const getAllCustomerReturns = async (companyId, workspaceId, filters = {}, pagin
         : null;
       if (itOrig) origNo = itOrig.originalInvoiceNo;
     }
+    const resolvedCreatedAt =
+      r.createdAt ||
+      (r._id && String(r._id).length === 24
+        ? new Date(parseInt(String(r._id).substring(0, 8), 16) * 1000)
+        : r.date);
     return {
       ...r,
+      createdAt: resolvedCreatedAt,
       originalInvoiceNo: origNo || r.originalInvoiceNo || "—",
     };
   });
@@ -2216,7 +2284,6 @@ const getAllCustomerReturns = async (companyId, workspaceId, filters = {}, pagin
 
     if (!isB2COnly && !isCashOrAdvOnly) {
       const icFilter = {
-        workspaceId: new mongoose.Types.ObjectId(workspaceId),
         "shippingDetails.destinationCompanyId": new mongoose.Types.ObjectId(companyId),
         companyId: { $ne: new mongoose.Types.ObjectId(companyId) },
         isDeleted: false,
@@ -2279,10 +2346,29 @@ const getAllCustomerReturns = async (companyId, workspaceId, filters = {}, pagin
     console.warn("[Sales Return] Inter-company sales return aggregation warning:", icErr?.message);
   }
 
+  const getDocCreationTime = (doc) => {
+    if (doc?.createdAt) {
+      const t = new Date(doc.createdAt).getTime();
+      if (!Number.isNaN(t) && t > 0) return t;
+    }
+    if (doc?._id) {
+      const idStr = String(doc._id);
+      if (idStr.length === 24) {
+        const t = parseInt(idStr.substring(0, 8), 16) * 1000;
+        if (!Number.isNaN(t) && t > 0) return t;
+      }
+    }
+    if (doc?.date) {
+      const t = new Date(doc.date).getTime();
+      if (!Number.isNaN(t) && t > 0) return t;
+    }
+    return 0;
+  };
+
   const combinedReturns = [...mappedReturns, ...interCompanySalesReturns];
   combinedReturns.sort((a, b) => {
-    const timeB = new Date(b.date || b.createdAt || 0).getTime();
-    const timeA = new Date(a.date || a.createdAt || 0).getTime();
+    const timeB = getDocCreationTime(b);
+    const timeA = getDocCreationTime(a);
     return timeB - timeA;
   });
 
@@ -2341,7 +2427,6 @@ const getReturnById = async (returnId, companyId, workspaceId) => {
     try {
       const isObjectId = mongoose.Types.ObjectId.isValid(returnId);
       const prQuery = {
-        workspaceId: new mongoose.Types.ObjectId(workspaceId),
         "shippingDetails.destinationCompanyId": new mongoose.Types.ObjectId(companyId),
         companyId: { $ne: new mongoose.Types.ObjectId(companyId) },
         isDeleted: false,
@@ -2401,9 +2486,41 @@ const getReturnById = async (returnId, companyId, workspaceId) => {
   return returnDoc;
 };
 
+const buildIncomingPurchaseReturnQuery = ({ workspaceId, companyId, returnId }) => {
+  const isObjectId = mongoose.Types.ObjectId.isValid(returnId);
+  const idConditions = isObjectId
+    ? [
+        { _id: new mongoose.Types.ObjectId(returnId) },
+        { returnNo: returnId },
+        { debitNoteNo: returnId },
+        { creditNoteNo: returnId },
+      ]
+    : [
+        { returnNo: returnId },
+        { debitNoteNo: returnId },
+        { creditNoteNo: returnId },
+      ];
+
+  const companyObjId = new mongoose.Types.ObjectId(companyId);
+  const tenantScopes = [
+    { "shippingDetails.destinationCompanyId": companyObjId },
+  ];
+  if (workspaceId && mongoose.Types.ObjectId.isValid(workspaceId)) {
+    tenantScopes.unshift({
+      workspaceId: new mongoose.Types.ObjectId(workspaceId),
+      companyId: companyObjId,
+    });
+  }
+
+  return {
+    isDeleted: false,
+    $and: [{ $or: tenantScopes }, { $or: idConditions }],
+  };
+};
+
 /**
  * Ingest fresh / general return items directly into active shelf inventory (Stock Matrix)
- * Works for both Inter-Company purchase returns and direct sales returns.
+ * Works for both Inter-Company purchase returns (including cross-workspace) and direct sales returns.
  */
 const ingestFreshStockToStore = async (
   returnId,
@@ -2413,26 +2530,7 @@ const ingestFreshStockToStore = async (
   userId
 ) => {
   const isObjectId = mongoose.Types.ObjectId.isValid(returnId);
-  const prQuery = {
-    workspaceId: new mongoose.Types.ObjectId(workspaceId),
-    isDeleted: false,
-    ...(isObjectId
-      ? {
-          $or: [
-            { _id: new mongoose.Types.ObjectId(returnId) },
-            { returnNo: returnId },
-            { debitNoteNo: returnId },
-            { creditNoteNo: returnId },
-          ],
-        }
-      : {
-          $or: [
-            { returnNo: returnId },
-            { debitNoteNo: returnId },
-            { creditNoteNo: returnId },
-          ],
-        }),
-  };
+  const prQuery = buildIncomingPurchaseReturnQuery({ workspaceId, companyId, returnId });
 
   const prDoc = await PurchaseReturn.findOne(prQuery);
 
@@ -2620,26 +2718,7 @@ const quarantineScrapToStore = async (
   userId
 ) => {
   const isObjectId = mongoose.Types.ObjectId.isValid(returnId);
-  const prQuery = {
-    workspaceId: new mongoose.Types.ObjectId(workspaceId),
-    isDeleted: false,
-    ...(isObjectId
-      ? {
-          $or: [
-            { _id: new mongoose.Types.ObjectId(returnId) },
-            { returnNo: returnId },
-            { debitNoteNo: returnId },
-            { creditNoteNo: returnId },
-          ],
-        }
-      : {
-          $or: [
-            { returnNo: returnId },
-            { debitNoteNo: returnId },
-            { creditNoteNo: returnId },
-          ],
-        }),
-  };
+  const prQuery = buildIncomingPurchaseReturnQuery({ workspaceId, companyId, returnId });
 
   const prDoc = await PurchaseReturn.findOne(prQuery);
 
@@ -2894,9 +2973,8 @@ const approveSalesReturn = async (returnId, { note = "" } = {}, user, companyId,
         }
         await legacyReturn.save({ session });
       } else {
-        // Check incoming Inter-Company PurchaseReturn
+        // Check incoming Inter-Company PurchaseReturn (supports cross-workspace B2B returns)
         purchaseReturnDoc = await PurchaseReturn.findOne({
-          workspaceId: new mongoose.Types.ObjectId(workspaceId),
           "shippingDetails.destinationCompanyId": new mongoose.Types.ObjectId(companyId),
           companyId: { $ne: new mongoose.Types.ObjectId(companyId) },
           isDeleted: false,
@@ -2980,11 +3058,44 @@ const approveSalesReturn = async (returnId, { note = "" } = {}, user, companyId,
     }
 
     if (cnOrConditions.length > 0) {
-      const linkedCreditNotes = await CreditNote.find({
-        workspaceId: new mongoose.Types.ObjectId(workspaceId),
+      const targetCnWorkspaceIds = [
+        ...new Set(
+          [workspaceId, purchaseReturnDoc?.workspaceId]
+            .filter((id) => id && mongoose.Types.ObjectId.isValid(id))
+            .map((id) => String(id))
+        ),
+      ].map((id) => new mongoose.Types.ObjectId(id));
+
+      let linkedCreditNotes = await CreditNote.find({
+        ...(targetCnWorkspaceIds.length > 0
+          ? { workspaceId: { $in: targetCnWorkspaceIds } }
+          : {}),
         isDeleted: false,
         $or: cnOrConditions,
       }).session(session);
+
+      // Self-heal: if an approved inter-company PurchaseReturn has a creditNoteNo without a materialized CreditNote row yet, sync it now
+      if (
+        linkedCreditNotes.length === 0 &&
+        purchaseReturnDoc &&
+        purchaseReturnDoc.creditNoteNo
+      ) {
+        try {
+          const { syncCreditNoteDocument } = await import(
+            "../../../catalog/purchase-returns/services/purchaseReturn.service.js"
+          );
+          await syncCreditNoteDocument(purchaseReturnDoc, purchaseReturnDoc.creditNoteNo);
+          linkedCreditNotes = await CreditNote.find({
+            ...(targetCnWorkspaceIds.length > 0
+              ? { workspaceId: { $in: targetCnWorkspaceIds } }
+              : {}),
+            isDeleted: false,
+            $or: cnOrConditions,
+          }).session(session);
+        } catch {
+          // non-blocking
+        }
+      }
 
       for (const cn of linkedCreditNotes) {
         cn.isApproved = true;

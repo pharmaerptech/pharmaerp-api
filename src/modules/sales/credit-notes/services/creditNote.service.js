@@ -539,11 +539,143 @@ export const cancelCreditNote = async (
   return creditNote;
 };
 
+const mapPurchaseReturnCreditNoteFields = (pr, fallbackSupplier = null) => {
+  const supp =
+    pr.supplierId && typeof pr.supplierId === "object" && pr.supplierId._id
+      ? pr.supplierId
+      : fallbackSupplier || {};
+
+  return {
+    workspaceId: pr.workspaceId,
+    companyId: pr.companyId,
+    branchId: pr.branchId,
+    partyType: "SUPPLIER",
+    customerId: null,
+    supplierId: supp._id || pr.supplierId || fallbackSupplier?._id || null,
+    supplierName:
+      supp.businessName ||
+      supp.name ||
+      fallbackSupplier?.businessName ||
+      fallbackSupplier?.name ||
+      "Supplier",
+    supplierPhone:
+      supp.mobile ||
+      supp.phone ||
+      fallbackSupplier?.mobile ||
+      fallbackSupplier?.phone ||
+      null,
+    supplierGst: supp.gstNumber || fallbackSupplier?.gstNumber || null,
+    billingMode: "B2B",
+    source: CREDIT_NOTE_SOURCE.PURCHASE_RETURN,
+    sourceReturnModel: "PurchaseReturn",
+    sourceReturnId: pr._id,
+    sourceReturnNo: pr.debitNoteNo || pr.returnNo,
+    subtotal: pr.taxableSubtotal || 0,
+    discount: 0,
+    tax: pr.totalGst || 0,
+    cgst: 0,
+    sgst: 0,
+    igst: 0,
+    roundOff: pr.roundOff || 0,
+    totalAmount: pr.grandTotal || 0,
+    items: (pr.items || []).map((it) => ({
+      productId: it.productId,
+      productName: it.productName,
+      pack: it.pack,
+      batchNo: it.batchNo,
+      batchNumber: it.batchNo,
+      batch: it.batchNo,
+      expiry: it.expiry || "",
+      expiryDate: it.expiry || "",
+      purchaseBillNo: it.purchaseBillNo || "",
+      sourceBin: it.sourceBin || "",
+      qty: it.returnQty,
+      quantity: it.returnQty,
+      rate: it.rate,
+      unitPrice: it.rate,
+      schemeDiscountPct: Number(it.schemeDiscountPct || 0),
+      discountPct: Number(it.discountPct || 0),
+      conditionDiscountPct: Number(it.conditionDiscountPct || 0),
+      taxableAmount: it.taxableAmount,
+      gstPct: it.gstPct,
+      gstRate: it.gstPct,
+      totalAmount: it.totalAmount,
+      total: it.totalAmount,
+    })),
+    notes: `Purchase Return Credit Note for #${pr.debitNoteNo || pr.returnNo}`,
+  };
+};
+
+const syncPurchaseReturnCreditNoteSafely = async (pr, fallbackSupplier = null) => {
+  if (!pr?._id || !pr?.workspaceId || !pr?.creditNoteNo) return;
+
+  const fieldsToSet = mapPurchaseReturnCreditNoteFields(pr, fallbackSupplier);
+  const existingByNo = await CreditNote.findOne({
+    workspaceId: pr.workspaceId,
+    creditNoteNo: pr.creditNoteNo,
+  })
+    .select("_id companyId source sourceReturnId partyType isDeleted")
+    .lean();
+
+  if (existingByNo) {
+    const sameReturn =
+      existingByNo.sourceReturnId &&
+      String(existingByNo.sourceReturnId) === String(pr._id);
+    const orphanSupplierDoc =
+      !existingByNo.sourceReturnId && existingByNo.partyType === "SUPPLIER";
+
+    if ((sameReturn || orphanSupplierDoc) && !existingByNo.isDeleted) {
+      await CreditNote.findOneAndUpdate(
+        { _id: existingByNo._id },
+        {
+          $set: {
+            ...fieldsToSet,
+            companyId: existingByNo.companyId || pr.companyId,
+          },
+        }
+      );
+    }
+    return;
+  }
+
+  try {
+    await CreditNote.findOneAndUpdate(
+      {
+        workspaceId: pr.workspaceId,
+        companyId: pr.companyId,
+        sourceReturnId: pr._id,
+        source: CREDIT_NOTE_SOURCE.PURCHASE_RETURN,
+      },
+      {
+        $set: {
+          ...fieldsToSet,
+          creditNoteNo: pr.creditNoteNo,
+        },
+        $setOnInsert: {
+          balanceAmount: pr.grandTotal || 0,
+          status: CREDIT_NOTE_STATUS.ACTIVE,
+          issueDate:
+            pr.creditNoteDate ||
+            pr.shippingDetails?.dispatchedAt ||
+            pr.returnDate ||
+            new Date(),
+          redeemedAmount: 0,
+        },
+      },
+      { upsert: true }
+    );
+  } catch (err) {
+    if (err?.code !== 11000) {
+      throw err;
+    }
+  }
+};
+
 /**
  * Get all credit notes with filters
  */
 export const getCreditNotes = async (query = {}, options = {}) => {
-  const { workspaceId, companyId, branchId, customerId, status, search, startDate, endDate, billingMode, partyType } = query;
+  const { workspaceId, companyId, branchId, customerId, supplierId, status, search, startDate, endDate, billingMode, partyType } = query;
 
   // Self-heal: ensure confirmed/dispatched PurchaseReturns with creditNoteNo exist in CreditNote collection
   try {
@@ -560,69 +692,7 @@ export const getCreditNotes = async (query = {}, options = {}) => {
         .lean();
 
       for (const pr of prsToSync) {
-        const supp = pr.supplierId || {};
-        await CreditNote.findOneAndUpdate(
-          {
-            workspaceId: pr.workspaceId,
-            companyId: pr.companyId,
-            sourceReturnId: pr._id,
-            source: CREDIT_NOTE_SOURCE.PURCHASE_RETURN,
-          },
-          {
-            $set: {
-              workspaceId: pr.workspaceId,
-              companyId: pr.companyId,
-              branchId: pr.branchId,
-              creditNoteNo: pr.creditNoteNo,
-              partyType: "SUPPLIER",
-              customerId: null,
-              supplierId: supp._id || pr.supplierId || null,
-              supplierName: supp.businessName || supp.name || "Supplier",
-              supplierPhone: supp.mobile || supp.phone || null,
-              supplierGst: supp.gstNumber || null,
-              billingMode: "B2B",
-              source: CREDIT_NOTE_SOURCE.PURCHASE_RETURN,
-              sourceReturnModel: "PurchaseReturn",
-              sourceReturnId: pr._id,
-              sourceReturnNo: pr.debitNoteNo || pr.returnNo,
-              subtotal: pr.taxableSubtotal || 0,
-              discount: 0,
-              tax: pr.totalGst || 0,
-              cgst: 0,
-              sgst: 0,
-              igst: 0,
-              roundOff: pr.roundOff || 0,
-              totalAmount: pr.grandTotal || 0,
-              balanceAmount: pr.grandTotal || 0,
-              status: CREDIT_NOTE_STATUS.ACTIVE,
-              issueDate: pr.creditNoteDate || pr.shippingDetails?.dispatchedAt || pr.returnDate || new Date(),
-              items: (pr.items || []).map((it) => ({
-                productId: it.productId,
-                productName: it.productName,
-                pack: it.pack,
-                batchNo: it.batchNo,
-                batchNumber: it.batchNo,
-                batch: it.batchNo,
-                expiry: it.expiry || "",
-                expiryDate: it.expiry || "",
-                qty: it.returnQty,
-                quantity: it.returnQty,
-                rate: it.rate,
-                unitPrice: it.rate,
-                taxableAmount: it.taxableAmount,
-                gstPct: it.gstPct,
-                gstRate: it.gstPct,
-                totalAmount: it.totalAmount,
-                total: it.totalAmount,
-              })),
-              notes: `Purchase Return Credit Note for #${pr.debitNoteNo || pr.returnNo}`,
-            },
-            $setOnInsert: {
-              redeemedAmount: 0,
-            },
-          },
-          { upsert: true }
-        );
+        await syncPurchaseReturnCreditNoteSafely(pr);
       }
     }
   } catch (syncErr) {
@@ -641,6 +711,10 @@ export const getCreditNotes = async (query = {}, options = {}) => {
 
   if (customerId) {
     mongoQuery.customerId = new mongoose.Types.ObjectId(customerId);
+  }
+
+  if (supplierId) {
+    mongoQuery.supplierId = new mongoose.Types.ObjectId(supplierId);
   }
 
   if (partyType && partyType !== "ALL") {
@@ -706,7 +780,10 @@ export const getCustomerCreditNotes = async (customerId, companyId, workspaceId)
     workspaceId,
     isDeleted: false,
   })
-    .sort({ issueDate: -1, createdAt: -1 })
+    .select(
+      "_id creditNoteNo sourceReturnNo originalInvoiceNo issueDate createdAt status isApproved approvalNote totalAmount balanceAmount redeemedAmount"
+    )
+    .sort({ createdAt: -1, _id: -1 })
     .lean();
 
   const activeNotes = creditNotes.filter(
@@ -731,6 +808,198 @@ export const getCustomerCreditNotes = async (customerId, companyId, workspaceId)
 };
 
 /**
+ * Get active credit notes and total balance for a supplier
+ */
+export const getSupplierCreditNotes = async (
+  supplierId,
+  companyId,
+  workspaceId,
+  queryParams = {}
+) => {
+  const Supplier = mongoose.model("Supplier");
+  const supplier = await Supplier.findOne({
+    _id: supplierId,
+    companyId,
+    workspaceId,
+    isDeleted: false,
+  }).select("name businessName mobile phone supplierCode");
+
+  if (!supplier) {
+    throw new ApiError(404, "Supplier not found");
+  }
+
+  // Self-heal: ensure confirmed/dispatched PurchaseReturns with creditNoteNo exist in CreditNote collection
+  try {
+    const PurchaseReturnModel = mongoose.models.PurchaseReturn;
+    if (PurchaseReturnModel) {
+      const prsToSync = await PurchaseReturnModel.find({
+        workspaceId: new mongoose.Types.ObjectId(workspaceId),
+        companyId: new mongoose.Types.ObjectId(companyId),
+        $or: [
+          { supplierId: supplier._id },
+          { "shippingDetails.destinationSupplierId": supplier._id },
+        ],
+        creditNoteNo: { $exists: true, $ne: "" },
+        status: { $ne: "CANCELLED" },
+        isDeleted: false,
+      })
+        .populate("supplierId", "businessName name contactPerson mobile phone gstNumber")
+        .lean();
+
+      for (const pr of prsToSync) {
+        await syncPurchaseReturnCreditNoteSafely(pr, supplier);
+      }
+    }
+  } catch (syncErr) {
+    console.error("Self-healing in getSupplierCreditNotes failed:", syncErr);
+  }
+
+  // Base match filter for all redeemable credit notes for this supplier (strictly active with positive balance)
+  const baseMatch = {
+    supplierId: new mongoose.Types.ObjectId(supplier._id),
+    companyId: new mongoose.Types.ObjectId(companyId),
+    workspaceId: new mongoose.Types.ObjectId(workspaceId),
+    isDeleted: false,
+    status: { $nin: [CREDIT_NOTE_STATUS.CANCELLED, CREDIT_NOTE_STATUS.FULLY_REDEEMED, CREDIT_NOTE_STATUS.REDEEMED, "FULLY_REDEEMED", "REDEEMED"] },
+    balanceAmount: { $gt: 0.001 },
+  };
+
+  // 1. Overall stats & counts for this supplier (unaffected by page/search filters)
+  const aggStats = await CreditNote.aggregate([
+    { $match: baseMatch },
+    {
+      $group: {
+        _id: null,
+        total: { $sum: 1 },
+        totalActiveBalance: { $sum: "$balanceAmount" },
+        approved: {
+          $sum: {
+            $cond: [
+              { $or: [{ $eq: ["$isApproved", true] }, { $eq: ["$status", CREDIT_NOTE_STATUS.APPROVED] }] },
+              1,
+              0,
+            ],
+          },
+        },
+        notApproved: {
+          $sum: {
+            $cond: [
+              {
+                $and: [
+                  { $ne: ["$isApproved", true] },
+                  { $ne: ["$status", CREDIT_NOTE_STATUS.APPROVED] },
+                ],
+              },
+              1,
+              0,
+            ],
+          },
+        },
+        partiallyRedeemed: {
+          $sum: {
+            $cond: [{ $eq: ["$status", CREDIT_NOTE_STATUS.PARTIALLY_REDEEMED] }, 1, 0],
+          },
+        },
+      },
+    },
+  ]);
+
+  const stats = aggStats[0] || {
+    total: 0,
+    totalActiveBalance: 0,
+    approved: 0,
+    notApproved: 0,
+    partiallyRedeemed: 0,
+  };
+
+  // 2. Build filtered query for server-side search & status filtering
+  const mongoQuery = {
+    supplierId: supplier._id,
+    companyId,
+    workspaceId,
+    isDeleted: false,
+    status: { $nin: [CREDIT_NOTE_STATUS.CANCELLED, CREDIT_NOTE_STATUS.FULLY_REDEEMED, CREDIT_NOTE_STATUS.REDEEMED, "FULLY_REDEEMED", "REDEEMED"] },
+    balanceAmount: { $gt: 0.001 },
+  };
+
+  const { search, status, page: rawPage, limit: rawLimit } = queryParams;
+
+  if (status && status !== "ALL") {
+    if (status === "APPROVED") {
+      mongoQuery.$or = [
+        { isApproved: true },
+        { status: CREDIT_NOTE_STATUS.APPROVED },
+      ];
+    } else if (status === "NOT_APPROVED") {
+      mongoQuery.isApproved = { $ne: true };
+      mongoQuery.status = { $ne: CREDIT_NOTE_STATUS.APPROVED };
+    } else if (status === "PARTIALLY_REDEEMED") {
+      mongoQuery.status = CREDIT_NOTE_STATUS.PARTIALLY_REDEEMED;
+    } else if (status === "ACTIVE") {
+      mongoQuery.status = CREDIT_NOTE_STATUS.ACTIVE;
+    } else {
+      mongoQuery.status = status;
+    }
+  }
+
+  if (search && search.trim()) {
+    const term = search.trim();
+    const searchFilter = {
+      $or: [
+        { creditNoteNo: { $regex: term, $options: "i" } },
+        { sourceReturnNo: { $regex: term, $options: "i" } },
+      ],
+    };
+    if (mongoQuery.$or) {
+      mongoQuery.$and = [{ $or: mongoQuery.$or }, searchFilter];
+      delete mongoQuery.$or;
+    } else {
+      mongoQuery.$or = searchFilter.$or;
+    }
+  }
+
+  // 3. Paginated slice for infinite scrolling
+  const page = Math.max(1, parseInt(rawPage, 10) || 1);
+  const limit = Math.max(1, Math.min(100, parseInt(rawLimit, 10) || 20));
+  const skip = (page - 1) * limit;
+
+  const [creditNotes, totalFiltered] = await Promise.all([
+    CreditNote.find(mongoQuery)
+      .select(
+        "_id creditNoteNo sourceReturnNo issueDate createdAt status isApproved approvalNote totalAmount balanceAmount redeemedAmount"
+      )
+      .sort({ createdAt: -1, _id: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean(),
+    CreditNote.countDocuments(mongoQuery),
+  ]);
+
+  const totalPages = Math.ceil(totalFiltered / limit) || 1;
+  const hasMore = page < totalPages;
+
+  return {
+    supplier,
+    creditNotes,
+    activeNotes: creditNotes,
+    totalActiveBalance: Math.round(Number(stats.totalActiveBalance || 0) * 100) / 100,
+    pagination: {
+      page,
+      limit,
+      total: totalFiltered,
+      totalPages,
+      hasMore,
+    },
+    counts: {
+      total: stats.total,
+      approved: stats.approved,
+      notApproved: stats.notApproved,
+      partiallyRedeemed: stats.partiallyRedeemed,
+    },
+  };
+};
+
+/**
  * Get single Credit Note by ID or Number
  */
 export const getCreditNoteById = async (idOrNo, companyId, workspaceId) => {
@@ -750,13 +1019,21 @@ export const getCreditNoteById = async (idOrNo, companyId, workspaceId) => {
         const prId = cnObj.sourceReturnId._id || cnObj.sourceReturnId;
         const pr = await PurchaseReturnModel.findById(prId).lean();
         if (pr && Array.isArray(pr.items) && pr.items.length > 0) {
-          const prItemsMap = new Map();
-          pr.items.forEach((item) => {
-            prItemsMap.set(String(item.productId), item);
-          });
-
           cnObj.items = (cnObj.items || []).map((it, idx) => {
-            const matchedPrItem = prItemsMap.get(String(it.productId)) || pr.items[idx] || pr.items[0];
+            const idxMatch =
+              pr.items[idx] && String(pr.items[idx].productId) === String(it.productId)
+                ? pr.items[idx]
+                : null;
+            const matchedPrItem =
+              idxMatch ||
+              pr.items.find(
+                (p) =>
+                  String(p.productId) === String(it.productId) &&
+                  String(p.batchNo || "").trim() === String(it.batchNo || "").trim()
+              ) ||
+              pr.items.find((p) => String(p.productId) === String(it.productId)) ||
+              pr.items[idx] ||
+              pr.items[0];
             return {
               ...it,
               batchNo: it.batchNo || matchedPrItem?.batchNo || "",
@@ -764,6 +1041,13 @@ export const getCreditNoteById = async (idOrNo, companyId, workspaceId) => {
               batch: it.batch || it.batchNo || matchedPrItem?.batchNo || "",
               expiry: it.expiry || matchedPrItem?.expiry || "",
               expiryDate: it.expiryDate || it.expiry || matchedPrItem?.expiry || "",
+              purchaseBillNo: it.purchaseBillNo || matchedPrItem?.purchaseBillNo || "",
+              sourceBin: it.sourceBin || matchedPrItem?.sourceBin || "",
+              schemeDiscountPct: Number(it.schemeDiscountPct ?? matchedPrItem?.schemeDiscountPct ?? 0),
+              discountPct: Number(it.discountPct ?? matchedPrItem?.discountPct ?? 0),
+              conditionDiscountPct: Number(
+                it.conditionDiscountPct ?? matchedPrItem?.conditionDiscountPct ?? 0
+              ),
             };
           });
         }
@@ -854,6 +1138,7 @@ export default {
   cancelCreditNote,
   getCreditNotes,
   getCustomerCreditNotes,
+  getSupplierCreditNotes,
   getCreditNoteById,
   getCreditNoteSummaryStats,
 };

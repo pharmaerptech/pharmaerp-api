@@ -57,16 +57,48 @@ const findCompanyByCode = async (companyCode, options = {}) => {
   }).select(options.select || "");
 };
 
-const findCompanyByGstin = async (workspaceId, gstin, options = {}) => {
-  if (!mongoose.Types.ObjectId.isValid(workspaceId) || !gstin) {
+const findActiveCompanyByField = async (field, value, options = {}) => {
+  if (!value) {
     return null;
   }
 
-  return Company.findOne({
-    workspaceId,
-    gstin: String(gstin).trim().toUpperCase(),
+  const query = {
+    [field]: value,
     isDeleted: false,
-  }).select(options.select || "");
+  };
+
+  if (options.excludeCompanyId && mongoose.Types.ObjectId.isValid(options.excludeCompanyId)) {
+    query._id = { $ne: options.excludeCompanyId };
+  }
+
+  return Company.findOne(query).select(options.select || "");
+};
+
+const findCompanyByEmail = async (email, options = {}) => {
+  const normalized = email ? String(email).trim().toLowerCase() : "";
+  if (!normalized) {
+    return null;
+  }
+
+  return findActiveCompanyByField("email", normalized, options);
+};
+
+const findCompanyByMobile = async (mobile, options = {}) => {
+  const normalized = mobile ? String(mobile).trim() : "";
+  if (!normalized) {
+    return null;
+  }
+
+  return findActiveCompanyByField("phones.mobile", normalized, options);
+};
+
+const findCompanyByGstin = async (gstin, options = {}) => {
+  const normalized = gstin ? String(gstin).trim().toUpperCase() : "";
+  if (!normalized) {
+    return null;
+  }
+
+  return findActiveCompanyByField("gstin", normalized, options);
 };
 
 const createCompany = async (payload, options = {}) => {
@@ -137,6 +169,8 @@ export default {
   findCompanyByIdAndWorkspace,
   findCompanyBySlug,
   findCompanyByCode,
+  findCompanyByEmail,
+  findCompanyByMobile,
   findCompanyByGstin,
   createCompany,
   saveCompany,

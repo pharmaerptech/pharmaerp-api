@@ -266,35 +266,6 @@ const getSupplierLedger = async (workspaceId, companyId, query = {}) => {
         if (supplier.ledgerAccountId) {
           targetAccountId = supplier.ledgerAccountId;
         }
-
-        // Self-healing: Check for any dispatched purchase returns missing ledger entries
-        try {
-          const PurchaseReturn = mongoose.model("PurchaseReturn");
-          const unsyncedReturns = await PurchaseReturn.find({
-            workspaceId: new mongoose.Types.ObjectId(workspaceId),
-            ...(companyId ? { companyId: new mongoose.Types.ObjectId(companyId) } : {}),
-            $or: [
-              { supplierId: supplier._id },
-              { "shippingDetails.destinationSupplierId": supplier._id },
-            ],
-            "shippingDetails.transitStatus": { $in: ["IN_TRANSIT", "DELIVERED", "DISPATCHED"] },
-            $or: [
-              { journalVoucherId: null },
-              { journalVoucherId: { $exists: false } },
-            ],
-          }).lean();
-
-          if (unsyncedReturns.length > 0) {
-            const { syncPurchaseReturnLedger } = await import(
-              "../../../catalog/purchase-returns/services/purchaseReturn.service.js"
-            );
-            for (const ret of unsyncedReturns) {
-              await syncPurchaseReturnLedger(ret, ret.creditNoteNo);
-            }
-          }
-        } catch (healErr) {
-          console.warn("Self-healing supplier ledger sync in report warning:", healErr?.message);
-        }
       }
     } catch (sErr) {
       console.warn("Failed to resolve supplier ledger account in report:", sErr?.message);

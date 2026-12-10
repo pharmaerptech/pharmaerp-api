@@ -306,6 +306,7 @@ export const getProductFacilityBatchesByQueryV2 = asyncHandler(async (req, res) 
 
   // 3. Branch / Facility Scoping
   const targetFacility = facility || facility_id || branch_id;
+  const extractedCompanyId = req.companyId || req.headers["x-company-id"] || req.body?.companyId || null;
   let targetBranchIds = [];
   if (targetFacility && targetFacility !== "all_facility") {
     if (!mongoose.Types.ObjectId.isValid(targetFacility)) {
@@ -316,7 +317,6 @@ export const getProductFacilityBatchesByQueryV2 = asyncHandler(async (req, res) 
     andConditions.push({ branch_id: branchObjectId });
   } else {
     // If the companyId is sent via headers or body but NOT in req.companyId because companyContextMiddleware is missing
-    const extractedCompanyId = req.companyId || req.headers["x-company-id"] || req.body.companyId;
     if (extractedCompanyId) {
       const BranchModel = mongoose.model("Branch");
       const validBranches = await BranchModel.find({ companyId: extractedCompanyId, isDeleted: false }).select("_id").lean();
@@ -527,7 +527,7 @@ export const getProductFacilityBatchesByQueryV2 = asyncHandler(async (req, res) 
     .populate("sourceBranchId", "name branchCode code")
     .populate({
       path: "purchaseBillId",
-      select: "companyId supplierId purchaseBillNo supplierInvoiceNo invoiceDate",
+      select: "companyId supplierId purchaseBillNo supplierInvoiceNo invoiceDate items",
       populate: {
         path: "supplierId",
         select: "businessName name gstNumber mobile phone email address",
@@ -603,7 +603,7 @@ export const getProductFacilityBatchesByQueryV2 = asyncHandler(async (req, res) 
             })
               .populate("supplierId", "businessName name gstNumber mobile phone email address")
               .sort({ invoiceDate: -1, createdAt: -1 })
-              .select("companyId supplierId purchaseBillNo supplierInvoiceNo invoiceDate")
+              .select("companyId supplierId purchaseBillNo supplierInvoiceNo invoiceDate items")
               .lean();
           }
 
@@ -703,8 +703,44 @@ export const getProductFacilityBatchesByQueryV2 = asyncHandler(async (req, res) 
       ? b.sourceTransferOrderId.toString()
       : null;
 
+    const billItems = Array.isArray(b.purchaseBillId?.items) ? b.purchaseBillId.items : [];
+    const matchedBillItem =
+      billItems.find(
+        (it) =>
+          String(it.productId) === String(rawProductId) &&
+          baseCleanBatchNo &&
+          String(it.batch || "")
+            .replace(/\s*\[(EXPIRED|BROKEN|SCRAP|IN|INCOMING|FRESH_RETURN)\]/gi, "")
+            .trim()
+            .toLowerCase() === baseCleanBatchNo.toLowerCase()
+      ) ||
+      billItems.find((it) => String(it.productId) === String(rawProductId)) ||
+      billItems[0] ||
+      null;
+
+    const billRate =
+      matchedBillItem && Number(matchedBillItem.rate || 0) > 0
+        ? Number(matchedBillItem.rate)
+        : Number(b.rate || b.pts || b.product?.pts || 0);
+
+    const billSchemeDiscountPct =
+      matchedBillItem?.schPct !== undefined && matchedBillItem?.schPct !== null
+        ? Number(matchedBillItem.schPct)
+        : Number(b.schemeDiscountPercent || 0);
+
+    const billDiscountPct = Number(matchedBillItem?.disc || 0);
+
+    const billGstPct =
+      matchedBillItem?.gst !== undefined && matchedBillItem?.gst !== null
+        ? Number(matchedBillItem.gst)
+        : Number(b.product?.hsnTaxpercent || 0);
+
     return {
       ...b,
+      rate: billRate,
+      schemeDiscountPct: billSchemeDiscountPct,
+      discountPct: billDiscountPct,
+      gstPct: billGstPct,
       isIncoming,
       sourceBranch: sourceBranchDoc,
       sourceBranchId,

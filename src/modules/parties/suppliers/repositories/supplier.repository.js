@@ -15,26 +15,42 @@ const findSupplierById = async (supplierId, options = {}) => {
     .select(options.select || "");
 };
 
+const buildScopedSupplierFilter = (supplierId, companyId, workspaceId) => {
+  if (
+    !mongoose.Types.ObjectId.isValid(supplierId) ||
+    !mongoose.Types.ObjectId.isValid(workspaceId)
+  ) {
+    return null;
+  }
+
+  const filter = {
+    _id: supplierId,
+    workspaceId,
+    isDeleted: false,
+  };
+
+  if (companyId !== undefined && companyId !== null && companyId !== "") {
+    if (!mongoose.Types.ObjectId.isValid(companyId)) {
+      return null;
+    }
+    filter.companyId = companyId;
+  }
+
+  return filter;
+};
+
 const findSupplierByIdCompanyAndWorkspace = async (
   supplierId,
   companyId,
   workspaceId,
   options = {}
 ) => {
-  if (
-    !mongoose.Types.ObjectId.isValid(supplierId) ||
-    !mongoose.Types.ObjectId.isValid(companyId) ||
-    !mongoose.Types.ObjectId.isValid(workspaceId)
-  ) {
+  const filter = buildScopedSupplierFilter(supplierId, companyId, workspaceId);
+  if (!filter) {
     return null;
   }
 
-  return Supplier.findOne({
-    _id: supplierId,
-    companyId,
-    workspaceId,
-    isDeleted: false,
-  })
+  return Supplier.findOne(filter)
     .populate("branchId", "name")
     .select(options.select || "");
 };
@@ -222,21 +238,13 @@ const getSuppliersStats = async (workspaceId, companyId, filters = {}) => {
 };
 
 const deleteSupplierById = async (supplierId, companyId, workspaceId, deletedBy) => {
-  if (
-    !mongoose.Types.ObjectId.isValid(supplierId) ||
-    !mongoose.Types.ObjectId.isValid(companyId) ||
-    !mongoose.Types.ObjectId.isValid(workspaceId)
-  ) {
+  const filter = buildScopedSupplierFilter(supplierId, companyId, workspaceId);
+  if (!filter) {
     return null;
   }
 
   return Supplier.findOneAndUpdate(
-    {
-      _id: supplierId,
-      companyId,
-      workspaceId,
-      isDeleted: false,
-    },
+    filter,
     {
       isDeleted: true,
       status: SUPPLIER_STATUS.INACTIVE,

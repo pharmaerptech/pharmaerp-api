@@ -343,6 +343,21 @@ companySchema.pre("validate", async function () {
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-+|-+$/g, "");
   }
+
+  if (typeof this.email === "string") {
+    const trimmedEmail = this.email.trim().toLowerCase();
+    this.email = trimmedEmail || null;
+  }
+
+  if (typeof this.gstin === "string") {
+    const trimmedGstin = this.gstin.trim().toUpperCase();
+    this.gstin = trimmedGstin || null;
+  }
+
+  if (this.phones && typeof this.phones.mobile === "string") {
+    const trimmedMobile = this.phones.mobile.trim();
+    this.phones.mobile = trimmedMobile || null;
+  }
 });
 
 companySchema.methods.toSafeObject = function () {
@@ -370,12 +385,34 @@ companySchema.index(
 );
 
 companySchema.index(
-  { workspaceId: 1, gstin: 1 },
+  { gstin: 1 },
   {
     unique: true,
     partialFilterExpression: {
       isDeleted: false,
       gstin: { $type: "string" },
+    },
+  },
+);
+
+companySchema.index(
+  { email: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      isDeleted: false,
+      email: { $type: "string" },
+    },
+  },
+);
+
+companySchema.index(
+  { "phones.mobile": 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      isDeleted: false,
+      "phones.mobile": { $type: "string" },
     },
   },
 );

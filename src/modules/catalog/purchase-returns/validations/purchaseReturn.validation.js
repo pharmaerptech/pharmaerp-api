@@ -39,7 +39,9 @@ const returnItemSchema = Joi.object({
 
   returnQty: Joi.number().min(1).required(),
   rate: Joi.number().min(0).required(),
+  schemeDiscountPct: Joi.number().min(0).max(100).default(0),
   discountPct: Joi.number().min(0).max(100).default(0),
+  conditionDiscountPct: Joi.number().min(0).max(100).default(0),
   taxableAmount: Joi.number().min(0).optional(),
   gstPct: Joi.number().min(0).max(100).default(0),
   cgstAmt: Joi.number().min(0).optional(),

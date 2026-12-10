@@ -61,7 +61,9 @@ const purchaseReturnItemSchema = new mongoose.Schema(
 
     returnQty: { type: Number, required: true, min: 1 },
     rate: { type: Number, required: true, default: 0 },
+    schemeDiscountPct: { type: Number, default: 0 },
     discountPct: { type: Number, default: 0 },
+    conditionDiscountPct: { type: Number, default: 0 },
     taxableAmount: { type: Number, required: true, default: 0 },
     gstPct: { type: Number, default: 0 },
     cgstAmt: { type: Number, default: 0 },
@@ -196,6 +198,12 @@ const purchaseReturnSchema = new mongoose.Schema(
     },
 
     journalVoucherId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "JournalVoucher",
+      default: null,
+    },
+
+    destinationJournalVoucherId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "JournalVoucher",
       default: null,

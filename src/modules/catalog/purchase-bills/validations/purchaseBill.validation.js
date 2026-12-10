@@ -86,3 +86,10 @@ export const getPurchaseBillsQuerySchema = Joi.object({
   branchId: Joi.string().trim().allow("all", "", null).optional(),
   status: Joi.string().trim().optional(),
 });
+
+export const rejectIncomingConsignmentSchema = Joi.object({
+  reason: Joi.string().trim().min(1).max(500).required().messages({
+    "string.empty": "Rejection reason is required",
+    "any.required": "Rejection reason is required",
+  }),
+});

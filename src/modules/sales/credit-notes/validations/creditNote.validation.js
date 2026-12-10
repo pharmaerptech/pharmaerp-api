@@ -16,6 +16,19 @@ export const customerIdParamSchema = Joi.object({
   customerId: objectId.required(),
 });
 
+export const supplierIdParamSchema = Joi.object({
+  supplierId: objectId.required(),
+});
+
+export const supplierCreditNotesQuerySchema = Joi.object({
+  page: Joi.number().integer().min(1).default(1),
+  limit: Joi.number().integer().min(1).max(100).default(20),
+  search: Joi.string().trim().allow("").optional(),
+  status: Joi.string()
+    .valid("ALL", "APPROVED", "NOT_APPROVED", "PARTIALLY_REDEEMED", ...Object.values(CREDIT_NOTE_STATUS))
+    .optional(),
+});
+
 export const queryCreditNotesSchema = Joi.object({
   page: Joi.number().integer().min(1).default(1),
   limit: Joi.number().integer().min(1).max(100).default(20),
@@ -24,6 +37,8 @@ export const queryCreditNotesSchema = Joi.object({
     .valid(...Object.values(CREDIT_NOTE_STATUS), "ALL")
     .optional(),
   customerId: objectId.optional(),
+  supplierId: objectId.optional(),
+  partyType: Joi.string().valid("CUSTOMER", "SUPPLIER", "ALL").optional(),
   branchId: objectId.optional(),
   source: Joi.string()
     .valid(...Object.values(CREDIT_NOTE_SOURCE))

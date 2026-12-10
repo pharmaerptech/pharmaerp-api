@@ -31,8 +31,9 @@ const run = async () => {
     const Ledger = mongoose.model("Ledger");
     const JournalVoucher = mongoose.model("JournalVoucher");
 
-    // Find all purchase returns that are dispatched / in-transit / delivered or have a creditNoteNo
+    // Find all approved purchase returns that are dispatched / in-transit / delivered or have a creditNoteNo
     const returns = await PurchaseReturn.find({
+      isApproved: true,
       $or: [
         { "shippingDetails.transitStatus": { $in: ["IN_TRANSIT", "DELIVERED", "DISPATCHED"] } },
         { status: { $in: ["DISPATCHED", "CONFIRMED", "COMPLETED"] } },

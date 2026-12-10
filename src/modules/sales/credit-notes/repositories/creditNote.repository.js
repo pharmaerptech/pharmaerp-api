@@ -148,7 +148,7 @@ const findCreditNotes = async (query = {}, options = {}) => {
   const page = Math.max(1, parseInt(options.page, 10) || 1);
   const limit = Math.max(1, parseInt(options.limit, 10) || 20);
   const skip = (page - 1) * limit;
-  const sort = options.sort || { issueDate: -1, createdAt: -1 };
+  const sort = options.sort || { createdAt: -1, _id: -1 };
 
   const [creditNotes, total] = await Promise.all([
     CreditNote.find(query)
@@ -163,8 +163,20 @@ const findCreditNotes = async (query = {}, options = {}) => {
     CreditNote.countDocuments(query),
   ]);
 
+  const mappedNotes = creditNotes.map((cn) => {
+    const resolvedCreatedAt =
+      cn.createdAt ||
+      (cn._id && String(cn._id).length === 24
+        ? new Date(parseInt(String(cn._id).substring(0, 8), 16) * 1000)
+        : cn.issueDate);
+    return {
+      ...cn,
+      createdAt: resolvedCreatedAt,
+    };
+  });
+
   return {
-    creditNotes,
+    creditNotes: mappedNotes,
     meta: {
       total,
       page,
