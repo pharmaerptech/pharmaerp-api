@@ -4,6 +4,7 @@ import PaymentQr from "../models/paymentQr.model.js";
 import CustomerCreditTransaction from "../../../../parties/customers/models/customerCreditTransaction.model.js";
 import CustomerAdvanceTransaction from "../../../../parties/customers/models/customerAdvanceTransaction.model.js";
 import ApiError from "../../../../../utils/ApiError.js";
+import { getISTDayBounds, getISTMonthBounds } from "../../../../../utils/istDate.js";
 
 /**
  * Aggregates transaction statistics for a specific PaymentQr (UPI VPA).
@@ -33,13 +34,10 @@ const getPaymentQrStats = async (paymentQrId, companyId, workspaceId, query = {}
 
   if (!qr) throw new ApiError(404, "Payment QR not found");
 
-  // Date helpers
+  // Date helpers (strictly IST)
   const now = new Date();
-  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const todayEnd = new Date(todayStart.getTime() + 24 * 60 * 60 * 1000 - 1);
-
-  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-  const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
+  const { startOfDay: todayStart, endOfDay: todayEnd } = getISTDayBounds(now);
+  const { startOfMonth: monthStart, endOfMonth: monthEnd } = getISTMonthBounds(now);
 
   // Optional date range filter from query
   const dateFrom = query.dateFrom ? new Date(query.dateFrom) : null;

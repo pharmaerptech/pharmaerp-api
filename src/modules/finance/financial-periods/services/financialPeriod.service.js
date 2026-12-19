@@ -3,6 +3,7 @@ import ApiError from "../../../../utils/ApiError.js";
 import financialPeriodRepository from "../repositories/financialPeriod.repository.js";
 import FinancialPeriod from "../models/financialPeriod.model.js";
 import { PERIOD_STATUS } from "../constants/financialPeriod.constant.js";
+import { getISTParts } from "../../../../utils/istDate.js";
 
 const createFinancialPeriod = async (workspaceId, companyId, userId, payload) => {
   const { startDate, endDate, periodType, periodCode, isCurrent, status } = payload;
@@ -24,7 +25,8 @@ const createFinancialPeriod = async (workspaceId, companyId, userId, payload) =>
       periodType,
       start,
       end,
-      { session }
+      { session },
+      workspaceId
     );
 
     if (overlap) {
@@ -37,8 +39,8 @@ const createFinancialPeriod = async (workspaceId, companyId, userId, payload) =>
     // 2. Generate period code if not specified
     let finalCode = periodCode;
     if (!finalCode) {
-      const startYear = start.getFullYear();
-      const endYear = end.getFullYear();
+      const startYear = getISTParts(start).year;
+      const endYear = getISTParts(end).year;
       const endYearShort = String(endYear).slice(-2);
       finalCode = `FY-${startYear}-${endYearShort}`;
     }
@@ -46,7 +48,7 @@ const createFinancialPeriod = async (workspaceId, companyId, userId, payload) =>
     // 3. Handle setting this as the current active period
     if (isCurrent === true) {
       await FinancialPeriod.updateMany(
-        { companyId, periodType },
+        { workspaceId, companyId, periodType },
         { isCurrent: false },
         { session }
       );
@@ -68,13 +70,15 @@ const createFinancialPeriod = async (workspaceId, companyId, userId, payload) =>
     );
 
     await session.commitTransaction();
-    session.endSession();
 
     return period.toSafeObject();
   } catch (error) {
-    await session.abortTransaction();
-    session.endSession();
+    if (typeof session.inTransaction === "function" ? session.inTransaction() : true) {
+      await session.abortTransaction();
+    }
     throw error;
+  } finally {
+    session.endSession();
   }
 };
 
@@ -123,18 +127,20 @@ const getFinancialPeriods = async (workspaceId, companyId, query = {}) => {
 };
 
 const getCurrentPeriod = async (workspaceId, companyId) => {
-  // Try to find marked current
+  // Try to find marked current YEAR period first
   let period = await FinancialPeriod.findOne({
     workspaceId,
     companyId,
+    periodType: "YEAR",
     isCurrent: true,
   });
 
   if (!period) {
-    // Fallback: most recent open period
+    // Fallback: most recent open YEAR period
     period = await FinancialPeriod.findOne({
       workspaceId,
       companyId,
+      periodType: "YEAR",
       status: PERIOD_STATUS.OPEN,
     }).sort({ startDate: -1 });
   }

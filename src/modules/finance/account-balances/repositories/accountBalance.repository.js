@@ -2,7 +2,9 @@ import mongoose from "mongoose";
 import AccountBalance from "../models/accountBalance.model.js";
 import Account from "../../chart-of-accounts/models/account.model.js";
 
-const findBalanceByAccountId = async (accountId, companyId, workspaceId) => {
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+
+const findBalanceByAccountId = async (accountId, companyId, workspaceId, options = {}) => {
   if (
     !mongoose.Types.ObjectId.isValid(accountId) ||
     !mongoose.Types.ObjectId.isValid(companyId) ||
@@ -15,10 +17,12 @@ const findBalanceByAccountId = async (accountId, companyId, workspaceId) => {
     accountId,
     companyId,
     workspaceId,
-  }).populate(
-    "accountId",
-    "accountName accountCode accountNature accountCategory openingBalance openingBalanceType description isSystem isCustomer isSupplier"
-  );
+  })
+    .session(options.session || null)
+    .populate(
+      "accountId",
+      "accountName accountCode accountNature accountCategory openingBalance openingBalanceType description isSystem isCustomer isSupplier"
+    );
 };
 
 const upsertBalance = async (
@@ -27,7 +31,8 @@ const upsertBalance = async (
   workspaceId,
   debitTotal,
   creditTotal,
-  lastTransactionAt = null
+  lastTransactionAt = undefined,
+  options = {}
 ) => {
   if (
     !mongoose.Types.ObjectId.isValid(accountId) ||
@@ -37,27 +42,56 @@ const upsertBalance = async (
     return null;
   }
 
-  let balanceObj = await AccountBalance.findOne({
-    accountId,
-    companyId,
-    workspaceId,
-  });
+  const session = options.session || null;
+  const hasDebit = debitTotal !== undefined && debitTotal !== null;
+  const hasCredit = creditTotal !== undefined && creditTotal !== null;
+  const nextDebit = hasDebit ? Math.max(0, round2(debitTotal)) : undefined;
+  const nextCredit = hasCredit ? Math.max(0, round2(creditTotal)) : undefined;
 
-  if (!balanceObj) {
-    balanceObj = new AccountBalance({
-      workspaceId,
-      companyId,
-      accountId,
-    });
+  const setStage = {
+    workspaceId: new mongoose.Types.ObjectId(workspaceId),
+    companyId: new mongoose.Types.ObjectId(companyId),
+    accountId: new mongoose.Types.ObjectId(accountId),
+    debitTotal: hasDebit ? nextDebit : { $ifNull: ["$debitTotal", 0] },
+    creditTotal: hasCredit ? nextCredit : { $ifNull: ["$creditTotal", 0] },
+  };
+
+  if (lastTransactionAt !== undefined) {
+    setStage.lastTransactionAt = lastTransactionAt;
+  } else {
+    setStage.lastTransactionAt = { $ifNull: ["$lastTransactionAt", null] };
   }
 
-  if (debitTotal !== undefined) balanceObj.debitTotal = debitTotal;
-  if (creditTotal !== undefined) balanceObj.creditTotal = creditTotal;
-  if (lastTransactionAt !== undefined) balanceObj.lastTransactionAt = lastTransactionAt;
-
-  return balanceObj.save();
+  return AccountBalance.findOneAndUpdate(
+    { accountId: new mongoose.Types.ObjectId(accountId) },
+    [
+      { $set: setStage },
+      {
+        $set: {
+          balance: {
+            $round: [{ $abs: { $subtract: ["$debitTotal", "$creditTotal"] } }, 2],
+          },
+          balanceType: {
+            $cond: [{ $gte: ["$debitTotal", "$creditTotal"] }, "dr", "cr"],
+          },
+        },
+      },
+    ],
+    {
+      upsert: true,
+      new: true,
+      session,
+    }
+  );
 };
 
+/**
+ * Atomically increments/decrements AccountBalance totals via MongoDB aggregation pipeline:
+ * - rounds to 2 decimals
+ * - clamps negative floating residue to 0
+ * - recomputes derived balance & balanceType in the same write
+ * - uses $max so backdated/reversed postings never regress lastTransactionAt
+ */
 const accumulateBalance = async (
   accountId,
   companyId,
@@ -76,28 +110,52 @@ const accumulateBalance = async (
   }
 
   const session = options.session || null;
+  const d = round2(debitChange);
+  const c = round2(creditChange);
+  const txDate = lastTransactionAt ? new Date(lastTransactionAt) : null;
 
-  let balanceObj = await AccountBalance.findOne({
-    accountId,
-    companyId,
-    workspaceId,
-  }).session(session);
-
-  if (!balanceObj) {
-    balanceObj = new AccountBalance({
-      workspaceId,
-      companyId,
-      accountId,
-      debitTotal: 0,
-      creditTotal: 0,
-    });
-  }
-
-  balanceObj.debitTotal += debitChange;
-  balanceObj.creditTotal += creditChange;
-  balanceObj.lastTransactionAt = lastTransactionAt;
-
-  return balanceObj.save({ session });
+  return AccountBalance.findOneAndUpdate(
+    { accountId: new mongoose.Types.ObjectId(accountId) },
+    [
+      {
+        $set: {
+          workspaceId: {
+            $ifNull: ["$workspaceId", new mongoose.Types.ObjectId(workspaceId)],
+          },
+          companyId: {
+            $ifNull: ["$companyId", new mongoose.Types.ObjectId(companyId)],
+          },
+          accountId: {
+            $ifNull: ["$accountId", new mongoose.Types.ObjectId(accountId)],
+          },
+          debitTotal: {
+            $max: [0, { $round: [{ $add: [{ $ifNull: ["$debitTotal", 0] }, d] }, 2] }],
+          },
+          creditTotal: {
+            $max: [0, { $round: [{ $add: [{ $ifNull: ["$creditTotal", 0] }, c] }, 2] }],
+          },
+          lastTransactionAt: txDate
+            ? { $max: [{ $ifNull: ["$lastTransactionAt", txDate] }, txDate] }
+            : { $ifNull: ["$lastTransactionAt", null] },
+        },
+      },
+      {
+        $set: {
+          balance: {
+            $round: [{ $abs: { $subtract: ["$debitTotal", "$creditTotal"] } }, 2],
+          },
+          balanceType: {
+            $cond: [{ $gte: ["$debitTotal", "$creditTotal"] }, "dr", "cr"],
+          },
+        },
+      },
+    ],
+    {
+      upsert: true,
+      new: true,
+      session,
+    }
+  );
 };
 
 const getBalances = async (workspaceId, companyId, filters = {}, options = {}) => {
@@ -143,9 +201,10 @@ const getBalances = async (workspaceId, companyId, filters = {}, options = {}) =
     shouldFilterAccounts = true;
   }
 
-  // 3. Search
+  // 3. Search (escaped regex to prevent ReDoS/SyntaxError)
   if (filters.search) {
-    const searchRegex = new RegExp(filters.search.trim(), "i");
+    const escaped = String(filters.search).trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const searchRegex = new RegExp(escaped, "i");
     accountFilter.$or = [
       { accountName: searchRegex },
       { accountCode: searchRegex },
@@ -165,13 +224,16 @@ const getBalances = async (workspaceId, companyId, filters = {}, options = {}) =
     query.accountId = { $in: matchingAccountIds };
   }
 
-  // Branch isolation for Cash Accounts: STRICT whitelist approach
-  if (filters.branchId) {
+  // Branch isolation for Cash Accounts: STRICT whitelist approach, exempting shared transit clearing accounts
+  if (filters.branchId && mongoose.Types.ObjectId.isValid(filters.branchId)) {
     const AccountModel = mongoose.model("Account");
     const allCashAccounts = await AccountModel.find({
       companyId,
       isDeleted: false,
       accountCategory: "CASH",
+      accountCode: {
+        $nin: ["SYS-COUNTER-CASH", "SYS-CASH-IN-TRANSIT", "CHEQ_IN_TRANSIT"],
+      },
     }).select("_id");
     const allCashAccountIds = allCashAccounts.map((a) => a._id.toString());
 

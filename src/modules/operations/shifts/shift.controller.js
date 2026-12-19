@@ -17,6 +17,9 @@ import BranchCash from "../../finance/treasury/cash-management/branch-cash/model
 import CustomerAdvanceTransaction from "../../parties/customers/models/customerAdvanceTransaction.model.js";
 import { getTimePeriod } from "../../../utils/timePeriod.js";
 import { getBusinessDateRange } from "../../../utils/businessDate.js";
+import { getISTDayBounds, getTodayISTString } from "../../../utils/istDate.js";
+import { isShiftForTodayIST, getSessionISTDate } from "../shared/sessionGuard.js";
+import { fetchShiftOperationalCashBuckets } from "../shared/shiftCashSummary.helper.js";
 
 export const createShift = asyncHandler(async (req, res, next) => {
   const branchId = req.headers["x-branch-id"] || req.branchId || req.query.branchId || req.body.branchId || null;
@@ -32,8 +35,9 @@ export const createShift = asyncHandler(async (req, res, next) => {
     return next(new ApiError(400, "A shift is already open for this branch. Please close it first."));
   }
 
-  // Handle date selection: default today, optionally tomorrow
-  const { canonicalDate } = getBusinessDateRange(req.body.date);
+  // Strictly today's IST date (shiftService.openShift enforces & binds to today's BusinessDay)
+  const todayIST = getTodayISTString();
+  const { canonicalDate } = getISTDayBounds(todayIST);
 
   // Check if branch cash is initialized
   const branchCash = await BranchCash.findOne({ branchId });
@@ -41,8 +45,8 @@ export const createShift = asyncHandler(async (req, res, next) => {
     return next(new ApiError(400, "Branch cash must be initialized before opening a shift. Please go to Treasury > Branch Cash to initialize it."));
   }
 
-  // NOTE: date and businessDayId are now resolved inside openShiftService
-  // from the active Business Day. We do not pass date from the request body.
+  // NOTE: date, istDate, and businessDayId are strictly derived inside openShiftService
+  // from today's active Business Day.
   const now = new Date();
   const openPeriod = getTimePeriod(now);
 
@@ -54,6 +58,7 @@ export const createShift = asyncHandler(async (req, res, next) => {
     openedBy: req.user?._id,
     openedAt: now,
     date: canonicalDate,
+    istDate: todayIST,
     openPeriod: openPeriod.id,
     shiftNo: `SHF-${Date.now().toString().slice(-6)}-${Math.floor(Math.random() * 100)}`
   };
@@ -82,8 +87,8 @@ export const listShifts = asyncHandler(async (req, res, next) => {
   
   if (branchId) filter.branchId = branchId;
   if (date) {
-    const { dateFilter } = getBusinessDateRange(date);
-    filter.date = dateFilter;
+    const { dateStr, dateFilter } = getISTDayBounds(date);
+    filter.$or = [{ istDate: dateStr }, { date: dateFilter }];
   }
   if (status && status !== "all") filter.status = status;
   
@@ -104,7 +109,15 @@ export const getOpenShift = asyncHandler(async (req, res, next) => {
     .populate("openedBy", "fullName firstName lastName email")
     .populate("closingInitiatedBy", "fullName firstName lastName email");
   if (!shift) return next(new ApiError(404, "No open shift found"));
-  res.status(200).json({ success: true, data: shift });
+  res.status(200).json({
+    success: true,
+    data: {
+      ...shift.toObject(),
+      istDate: getSessionISTDate(shift, "date"),
+      todayIST: getTodayISTString(),
+      isExpired: !isShiftForTodayIST(shift),
+    },
+  });
 });
 
 export const getShiftById = asyncHandler(async (req, res, next) => {
@@ -884,8 +897,31 @@ export const getShiftSummary = asyncHandler(async (req, res, next) => {
     }
   }
 
-  // Correct expected cash formula: Opening + Cash Sales − Withdrawals + Deposits
-  const expectedClosingCashAmount = expectedClosingCashAmount_raw - totalWithdrawals + totalDeposits;
+  // Operational CashTransactions (Cash Expenses, Cash Purchases, Other Cash In/Out) — authoritative, NO manualWithdrawals hack
+  const liveBuckets =
+    shift.status === "closed"
+      ? {
+          cashExpenseTotal: Number(shift.cashExpenseTotal) || 0,
+          cashExpenseCount: Number(shift.cashExpenseCount) || 0,
+          cashPurchaseTotal: Number(shift.cashPurchaseTotal) || 0,
+          cashPurchaseCount: Number(shift.cashPurchaseCount) || 0,
+          otherCashInTotal: Number(shift.otherCashInTotal) || 0,
+          otherCashOutTotal: Number(shift.otherCashOutTotal) || 0,
+        }
+      : await fetchShiftOperationalCashBuckets(shift, { endTime: new Date() });
+
+  // Authoritative expected cash formula: Opening + Cash Sales + Adv/Credit Cash + Deposits - Withdrawals - Expenses - Purchases + Other In - Other Out
+  const expectedClosingCashAmount =
+    Math.round(
+      (expectedClosingCashAmount_raw -
+        totalWithdrawals +
+        totalDeposits -
+        liveBuckets.cashExpenseTotal -
+        liveBuckets.cashPurchaseTotal +
+        liveBuckets.otherCashInTotal -
+        liveBuckets.otherCashOutTotal) *
+        100
+    ) / 100;
 
   const summary = {
     ...shift.toObject(),
@@ -952,6 +988,12 @@ export const getShiftSummary = asyncHandler(async (req, res, next) => {
     deposits,
     totalWithdrawals,
     totalDeposits,
+    cashExpenseTotal: liveBuckets.cashExpenseTotal,
+    cashExpenseCount: liveBuckets.cashExpenseCount,
+    cashPurchaseTotal: liveBuckets.cashPurchaseTotal,
+    cashPurchaseCount: liveBuckets.cashPurchaseCount,
+    otherCashInTotal: liveBuckets.otherCashInTotal,
+    otherCashOutTotal: liveBuckets.otherCashOutTotal,
     // Cancelled metrics & breakdown
     cancelledInvoiceCount: (shift.status === "closed" && shift.cancelledInvoiceCount != null) ? shift.cancelledInvoiceCount : cancelledInvoiceCount,
     cancelledSalesTotal: (shift.status === "closed" && shift.cancelledSalesTotal != null) ? shift.cancelledSalesTotal : cancelledSalesTotal,

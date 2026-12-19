@@ -108,7 +108,7 @@ const recalculateBalance = async (accountId, companyId, workspaceId) => {
     workspaceId,
     debitTotal,
     creditTotal,
-    null
+    undefined
   );
 
   return updatedBalance.toSafeObject();

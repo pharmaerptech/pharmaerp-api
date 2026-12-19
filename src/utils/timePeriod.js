@@ -1,13 +1,15 @@
+import { getISTParts } from "./istDate.js";
+
 /**
  * Shift Time Period Utility
  *
- * Maps a given Date to one of four named time periods based on local hour.
+ * Maps a given Date to one of four named time periods based on IST (Asia/Kolkata) hour.
  *
  * Periods:
- *   Morning   → 00:00 – 11:59
- *   Afternoon → 12:00 – 16:59
- *   Evening   → 17:00 – 19:59
- *   Night     → 20:00 – 23:59
+ *   Morning   → 00:00 – 11:59 IST
+ *   Afternoon → 12:00 – 16:59 IST
+ *   Evening   → 17:00 – 19:59 IST
+ *   Night     → 20:00 – 23:59 IST
  */
 
 export const TIME_PERIODS = {
@@ -18,14 +20,13 @@ export const TIME_PERIODS = {
 };
 
 /**
- * Returns the time period object for a given Date instance.
- * Uses local (server) time hours.
+ * Returns the time period object for a given Date instance in IST.
  *
  * @param {Date} date
  * @returns {{ id: string, label: string }}
  */
-export const getTimePeriod = (date) => {
-  const hour = date.getHours();
+export const getTimePeriod = (date = new Date()) => {
+  const { hour } = getISTParts(date);
 
   if (hour < 12) return TIME_PERIODS.MORNING;
   if (hour < 17) return TIME_PERIODS.AFTERNOON;

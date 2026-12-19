@@ -33,6 +33,9 @@ import {
   upsertIsolatedScrapBatch,
 } from "../../../catalog/products/helpers/scrapBatch.helper.js";
 import { resolveCustomerHistoryScope } from "../../../parties/customers/helpers/customerHistoryScope.js";
+import { parseISTTransactionDate } from "../../../../utils/businessDate.js";
+import { getISTFinancialYearCode, getISTParts } from "../../../../utils/istDate.js";
+import { assertActiveTodaySession } from "../../../operations/shared/sessionGuard.js";
 import Account from "../../../finance/chart-of-accounts/models/account.model.js";
 import voucherNumberService from "../../../finance/journal-vouchers/services/voucherNumber.service.js";
 import journalVoucherService from "../../../finance/journal-vouchers/services/journalVoucher.service.js";
@@ -703,22 +706,15 @@ const recordCustomerReturn = async (
 
     const branchInitials = getBranchInitials(targetBranch);
 
-    // 3. Resolve Financial Year & Return Memo prefix
-    const returnDateObj = returnData.date ? new Date(returnData.date) : new Date();
-    let fyString = "";
-    const month = returnDateObj.getMonth();
-    const year = returnDateObj.getFullYear();
-    if (month >= 3) {
-      fyString = `${year.toString().slice(-2)}${(year + 1).toString().slice(-2)}`;
-    } else {
-      fyString = `${(year - 1).toString().slice(-2)}${year.toString().slice(-2)}`;
-    }
+    // 3. Resolve Financial Year & Return Memo prefix (strictly in IST)
+    const returnDateObj = parseISTTransactionDate(returnData.date);
+    let fyString = getISTFinancialYearCode(returnDateObj);
 
     let period = periods?.periods?.[0];
     const financialPeriodId = period ? period._id : null;
     if (period && period.startDate && period.endDate) {
-      const startYear = new Date(period.startDate).getFullYear();
-      const endYear = new Date(period.endDate).getFullYear();
+      const startYear = getISTParts(period.startDate).year;
+      const endYear = getISTParts(period.endDate).year;
       fyString = `${startYear.toString().slice(-2)}${endYear.toString().slice(-2)}`;
     }
 
@@ -788,78 +784,16 @@ const recordCustomerReturn = async (
       }).session(session);
     }
 
-    // 5. Shift and Business Day Gatekeeper Resolution
-    let resolvedShiftId = returnData.shiftId || null;
-    let resolvedBusinessDayId = null;
+    // 5. Shift and Business Day Gatekeeper Resolution (strictly today IST)
+    const { businessDay: activeBusinessDay, shift: candidateShift } =
+      await assertActiveTodaySession({
+        branchId: resolvedBranchId,
+        shiftId: returnData.shiftId || null,
+        operationLabel: "process return",
+      });
 
-    if (!resolvedBranchId) {
-      throw new ApiError(
-        400,
-        "Cannot process return. A valid branch with an open Business Day and open Shift is required."
-      );
-    }
-
-    {
-      const [activeBusinessDay, candidateShift] = await Promise.all([
-        BusinessDay.findOne({
-          branchId: resolvedBranchId,
-          status: { $in: ["open", "closing"] },
-        }),
-        resolvedShiftId
-          ? Shift.findById(resolvedShiftId)
-          : Shift.findOne({
-              branchId: resolvedBranchId,
-              status: { $in: ["open", "closing"] },
-            }),
-      ]);
-
-      const isDayClosed = !activeBusinessDay || activeBusinessDay.status === "closed";
-      const isDayClosing = activeBusinessDay && activeBusinessDay.status === "closing";
-      const isShiftClosed = !candidateShift || candidateShift.status === "closed";
-      const isShiftClosing = candidateShift && candidateShift.status === "closing";
-
-      if (isDayClosing) {
-        const err = new ApiError(
-          409,
-          "Cannot process return. Business Day closing has been initiated on another device. Returns are locked."
-        );
-        err.code = "BUSINESS_DAY_CLOSING_IN_PROGRESS";
-        throw err;
-      }
-
-      if (isShiftClosing) {
-        const err = new ApiError(
-          409,
-          "Cannot process return. Shift closing has been initiated on another device. Returns are locked."
-        );
-        err.code = "SHIFT_CLOSING_IN_PROGRESS";
-        throw err;
-      }
-
-      if (isDayClosed && isShiftClosed) {
-        throw new ApiError(
-          400,
-          "Cannot process return. The shift is closed, the business day is closed. Please open a business day and shift before processing returns."
-        );
-      }
-
-      if (isDayClosed) {
-        throw new ApiError(
-          400,
-          "Cannot process return. The Business Day is closed for this branch. Please open a Business Day before processing returns."
-        );
-      }
-
-      if (isShiftClosed || candidateShift.status !== "open") {
-        throw new ApiError(
-          400,
-          "Cannot process return. The shift is closed. Please open a new shift before processing returns."
-        );
-      }
-
-      resolvedBusinessDayId = activeBusinessDay._id;
-      resolvedShiftId = candidateShift._id;
-    }
+    const resolvedBusinessDayId = activeBusinessDay._id;
+    const resolvedShiftId = candidateShift._id;
 
     const grandTotal = Number(returnData.grandTotal || 0);
     const rawReturnType = String(returnData.returnType || "").toLowerCase();
@@ -1067,7 +1001,7 @@ const recordCustomerReturn = async (
       customerPhone: customer?.mobile || customer?.phone || returnData.customerPhone || null,
       returnNo: finalReturnNo,
       invoiceNo: finalReturnNo,
-      date: returnData.date || new Date(),
+      date: returnDateObj,
       financialPeriodId,
       shiftId: resolvedShiftId || null,
       businessDayId: resolvedBusinessDayId || null,
@@ -1404,45 +1338,22 @@ const recordCustomerReturn = async (
       await savedReturn.save({ session });
     }
 
-    // C. Cash Refund: deduct from running cash counter & update Branch Cash via CashTransaction
-    let cashRefundHandled = false;
-    try {
-      const acctRes = await postReturnAccounting({
-        savedReturn,
-        customer,
-        resolvedBranchId,
-        returnType,
-        dispensedDenoms,
-        changeDenoms,
-        resolvedShiftId,
-        resolvedBusinessDayId,
-        workspaceId: resolvedWorkspaceId,
-        companyId: resolvedCompId,
-        user,
-        session,
-      });
-      cashRefundHandled = Boolean(acctRes?.cashRefundHandled);
-    } catch (retAcctErr) {
-      console.warn("[Sales Return] Return accounting error:", retAcctErr.message);
-    }
-
-    if (returnType === "cash_refund" && !cashRefundHandled) {
-      try {
-        if (resolvedBranchId) {
-          await branchCashRepository.deductRunningCash(
-            resolvedBranchId,
-            companyId,
-            grandTotal,
-            dispensedDenoms,
-            changeDenoms,
-            user?._id,
-            { session }
-          );
-        }
-      } catch (cashErr) {
-        console.warn("[Sales Return] Running cash deduction error:", cashErr.message);
-      }
-    }
+    // C. Cash Refund: deduct from running cash counter & update Branch Cash via CashTransaction.
+    // Do NOT silently swallow errors & double-deduct — propagate to abort the transaction cleanly!
+    await postReturnAccounting({
+      savedReturn,
+      customer,
+      resolvedBranchId,
+      returnType,
+      dispensedDenoms,
+      changeDenoms,
+      resolvedShiftId,
+      resolvedBusinessDayId,
+      workspaceId: resolvedWorkspaceId,
+      companyId: resolvedCompId,
+      user,
+      session,
+    });
 
     // 10. Real-time Active Shift Sync
     if (resolvedShiftId) {

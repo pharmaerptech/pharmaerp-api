@@ -8,6 +8,7 @@ import {
   DEFAULT_CREDIT_NOTE_VALIDITY_DAYS,
 } from "../constants/creditNote.constant.js";
 import ApiError from "../../../../utils/ApiError.js";
+import { getISTRange } from "../../../../utils/istDate.js";
 
 /**
  * Issue an official Credit Note (from sales return or manual adjustment)
@@ -796,16 +797,13 @@ export const getCreditNotes = async (query = {}, options = {}) => {
   }
 
   if (startDate || endDate) {
+    const { start, end } = getISTRange(startDate, endDate);
     mongoQuery.issueDate = {};
     if (startDate) {
-      const s = new Date(startDate);
-      s.setHours(0, 0, 0, 0);
-      mongoQuery.issueDate.$gte = s;
+      mongoQuery.issueDate.$gte = start;
     }
     if (endDate) {
-      const e = new Date(endDate);
-      e.setHours(23, 59, 59, 999);
-      mongoQuery.issueDate.$lte = e;
+      mongoQuery.issueDate.$lte = end;
     }
   }
 

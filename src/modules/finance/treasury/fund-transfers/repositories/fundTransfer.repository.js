@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import FundTransfer from "../models/fundTransfer.model.js";
+import { getISTParts } from "../../../../../utils/istDate.js";
 
 const POPULATE_FROM = [
   { path: "fromBankAccountId", select: "accountName accountNumber bankMasterId" },
@@ -123,7 +124,7 @@ const getFundTransfers = async (
 };
 
 const getNextTransferNumber = async (companyId, workspaceId, options = {}) => {
-  const year = new Date().getFullYear();
+  const year = getISTParts(new Date()).year;
   const prefix = `FT-${year}-`;
 
   const last = await FundTransfer.findOne({

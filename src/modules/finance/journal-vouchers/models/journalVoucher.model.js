@@ -77,6 +77,29 @@ const journalVoucherSchema = new mongoose.Schema(
       default: null,
     },
 
+    cancelledBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+
+    cancelledAt: {
+      type: Date,
+      default: null,
+    },
+
+    cancellationReason: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+
+    reversedFromVoucherId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "JournalVoucher",
+      default: null,
+    },
+
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
@@ -99,6 +122,15 @@ journalVoucherSchema.index(
   { companyId: 1, voucherNumber: 1 },
   {
     unique: true,
+  }
+);
+
+// Prevent duplicate reversal vouchers for the same original voucher
+journalVoucherSchema.index(
+  { companyId: 1, reversedFromVoucherId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { reversedFromVoucherId: { $type: "objectId" } },
   }
 );
 

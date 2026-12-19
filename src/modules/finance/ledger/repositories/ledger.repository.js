@@ -2,7 +2,6 @@ import mongoose from "mongoose";
 import Ledger from "../models/ledger.model.js";
 
 const createLedgerEntry = async (payload, options = {}) => {
-  const t = Date.now();
   const [entry] = await Ledger.create([payload], {
     session: options.session || null,
   });
@@ -140,14 +139,10 @@ const getLedgerEntries = async (
     query.companyId = new mongoose.Types.ObjectId(companyId);
   }
   
-  console.log("getLedgerEntries query:", query);
-
   if (accountId) {
     if (mongoose.Types.ObjectId.isValid(accountId)) {
       query.accountId = new mongoose.Types.ObjectId(accountId);
-      console.log("getLedgerEntries adding accountId:", query.accountId);
     } else {
-      console.log("getLedgerEntries invalid accountId:", accountId);
       return { entries: [], total: 0, page: 1, limit: 20 };
     }
   }
@@ -184,7 +179,9 @@ const getLedgerEntries = async (
     if (query.companyId) {
       accountFilter.companyId = query.companyId;
     }
-    const allCashAccounts = await Account.find(accountFilter).select("_id");
+    const allCashAccounts = await Account.find(accountFilter)
+      .select("_id")
+      .session(options.session || null);
     const allCashAccountIds = allCashAccounts.map(a => a._id.toString());
 
     const BranchCash = mongoose.model("BranchCash");
@@ -196,7 +193,9 @@ const getLedgerEntries = async (
     if (query.companyId) {
       branchCashFilter.companyId = query.companyId;
     }
-    const validBranchCashAccounts = await BranchCash.find(branchCashFilter).select("ledgerAccountId");
+    const validBranchCashAccounts = await BranchCash.find(branchCashFilter)
+      .select("ledgerAccountId")
+      .session(options.session || null);
     const validLedgerIds = validBranchCashAccounts
       .map(c => c.ledgerAccountId?.toString())
       .filter(Boolean);
@@ -229,10 +228,13 @@ const getLedgerEntries = async (
       .populate("voucherId", "voucherType referenceNumber narration status")
       .sort(sort)
       .session(options.session || null);
-    const aggregate = await Ledger.aggregate([
+    const aggAll = Ledger.aggregate([
       { $match: query },
       { $group: { _id: null, totalDebit: { $sum: "$debit" }, totalCredit: { $sum: "$credit" } } }
     ]);
+    const aggregate = options.session && typeof aggAll.session === "function"
+      ? await aggAll.session(options.session)
+      : await aggAll;
     const totalDebit = aggregate[0]?.totalDebit || 0;
     const totalCredit = aggregate[0]?.totalCredit || 0;
     
@@ -258,20 +260,41 @@ const getLedgerEntries = async (
   const limit = Math.min(100, Math.max(1, parseInt(options.limit) || 20));
   const skip = (page - 1) * limit;
 
-  const [entries, total, aggregate] = await Promise.all([
-    Ledger.find(query)
+  let entries;
+  let total;
+  let aggregate;
+  if (options.session) {
+    entries = await Ledger.find(query)
       .populate("accountId", "accountName accountCode accountNature accountCategory")
       .populate("voucherId", "voucherType referenceNumber narration status")
       .sort(sort)
       .skip(skip)
       .limit(limit)
-      .session(options.session || null),
-    Ledger.countDocuments(query).session(options.session || null),
-    Ledger.aggregate([
+      .session(options.session);
+    total = await Ledger.countDocuments(query).session(options.session);
+    const aggQuery = Ledger.aggregate([
       { $match: query },
       { $group: { _id: null, totalDebit: { $sum: "$debit" }, totalCredit: { $sum: "$credit" } } }
-    ])
-  ]);
+    ]);
+    aggregate = typeof aggQuery.session === "function"
+      ? await aggQuery.session(options.session)
+      : await aggQuery;
+  } else {
+    [entries, total, aggregate] = await Promise.all([
+      Ledger.find(query)
+        .populate("accountId", "accountName accountCode accountNature accountCategory")
+        .populate("voucherId", "voucherType referenceNumber narration status")
+        .sort(sort)
+        .skip(skip)
+        .limit(limit)
+        .session(null),
+      Ledger.countDocuments(query).session(null),
+      Ledger.aggregate([
+        { $match: query },
+        { $group: { _id: null, totalDebit: { $sum: "$debit" }, totalCredit: { $sum: "$credit" } } }
+      ])
+    ]);
+  }
 
   const totalDebit = aggregate[0]?.totalDebit || 0;
   const totalCredit = aggregate[0]?.totalCredit || 0;
@@ -290,16 +313,30 @@ const getLedgerEntries = async (
       ? { ...accountScopeQuery, ...olderCondition }
       : accountScopeQuery;
 
-    const [beforeAgg, account, obEntry] = await Promise.all([
-      olderCondition
-        ? Ledger.aggregate([
+    let beforeAgg;
+    let account;
+    let obEntry;
+    if (options.session) {
+      beforeAgg = olderCondition
+        ? await Ledger.aggregate([
             { $match: beforeQuery },
             { $group: { _id: null, totalDebit: { $sum: "$debit" }, totalCredit: { $sum: "$credit" } } }
-          ]).session(options.session || null)
-        : Promise.resolve([]),
-      Account.findById(query.accountId).session(options.session || null),
-      Ledger.findOne({ ...accountScopeQuery, voucherNumber: { $regex: /^OB-/ } }).session(options.session || null),
-    ]);
+          ]).session(options.session)
+        : [];
+      account = await Account.findById(query.accountId).session(options.session);
+      obEntry = await Ledger.findOne({ ...accountScopeQuery, voucherNumber: { $regex: /^OB-/ } }).session(options.session);
+    } else {
+      [beforeAgg, account, obEntry] = await Promise.all([
+        olderCondition
+          ? Ledger.aggregate([
+              { $match: beforeQuery },
+              { $group: { _id: null, totalDebit: { $sum: "$debit" }, totalCredit: { $sum: "$credit" } } }
+            ]).session(null)
+          : Promise.resolve([]),
+        Account.findById(query.accountId).session(null),
+        Ledger.findOne({ ...accountScopeQuery, voucherNumber: { $regex: /^OB-/ } }).session(null),
+      ]);
+    }
     if (account) {
       const isAssetOrExpense = ["ASSET", "EXPENSE"].includes(account.accountNature);
       let currentBalance = computeOpeningBaseline(account, Boolean(obEntry));

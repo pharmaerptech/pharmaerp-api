@@ -5,14 +5,14 @@ import {
   CASH_TRANSACTION_DIRECTION,
   CASH_TRANSACTION_STATUS,
   CASH_SETTLEMENT_STATUS,
+  CASH_SOURCE_TYPE,
+  PARENT_OWNED_CASH_SOURCE_TYPES,
 } from "../constants/cashTransaction.constant.js";
 
 import BranchCash from "../../branch-cash/models/branchCash.model.js";
 import branchCashRepository from "../../branch-cash/repositories/branchCash.repository.js";
-import branchCashService from "../../branch-cash/services/branchCash.service.js";
+import { validateDenominationArray } from "../../branch-cash/utils/denomination.util.js";
 import Account from "../../../../chart-of-accounts/models/account.model.js";
-import accountGroupRepository from "../../../../chart-of-accounts/repositories/accountGroup.repository.js";
-import accountRepository from "../../../../chart-of-accounts/repositories/account.repository.js";
 import journalVoucherRepository from "../../../../journal-vouchers/repositories/journalVoucher.repository.js";
 import journalLineRepository from "../../../../journal-vouchers/repositories/journalLine.repository.js";
 import journalPostingService from "../../../../journal-vouchers/services/journalPosting.service.js";
@@ -21,6 +21,10 @@ import { VOUCHER_TYPE } from "../../../../journal-vouchers/constants/voucherType
 import voucherNumberService from "../../../../journal-vouchers/services/voucherNumber.service.js";
 import BusinessDay from "../../../../../operations/business-days/businessDay.model.js";
 import { Shift } from "../../../../../operations/shifts/shift.model.js";
+import {
+  isBusinessDayForTodayIST,
+  isShiftForTodayIST,
+} from "../../../../../operations/shared/sessionDate.js";
 
 import findOrCreateSystemAccount, {
   getCounterCashClearingAccount,
@@ -41,23 +45,33 @@ const createCashTransaction = async (workspaceId, companyId, userId, payload, op
     denominations,
     branchId,
     partition = "running",
+    sourceType = CASH_SOURCE_TYPE.DIRECT_CASH,
+    sourceId = null,
+    voucherType = VOUCHER_TYPE.JOURNAL,
   } = payload;
 
+  const numericAmount = Math.round((Number(amount) || 0) * 100) / 100;
+  if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+    throw new ApiError(400, "Cash transaction amount must be greater than zero");
+  }
+
   const providedSession = options.session;
-  const session = providedSession || await mongoose.startSession();
-  
+  const session = providedSession || (await mongoose.startSession());
+
   if (!providedSession) {
     session.startTransaction();
   }
 
   try {
     // 1. Verify BranchCash exists
-    const branchCash = payload.preLoadedBranchCash || await BranchCash.findOne({
-      branchId,
-      companyId,
-      workspaceId,
-      isActive: true,
-    }).session(session);
+    const branchCash =
+      payload.preLoadedBranchCash ||
+      (await BranchCash.findOne({
+        branchId,
+        companyId,
+        workspaceId,
+        isActive: true,
+      }).session(session));
 
     if (!branchCash) {
       throw new ApiError(400, "Branch Cash not found or inactive");
@@ -84,21 +98,27 @@ const createCashTransaction = async (workspaceId, companyId, userId, payload, op
     if (!isDirectBranchCash && branchId) {
       if (!resolvedBusinessDayId) {
         const activeDay = await BusinessDay.findOne({
+          workspaceId,
+          companyId,
           branchId,
           status: { $in: ["open", "closing"] },
         })
-          .select("_id")
+          .select("_id istDate date businessDate status")
           .session(session);
-        resolvedBusinessDayId = activeDay?._id || null;
+        if (activeDay && isBusinessDayForTodayIST(activeDay)) {
+          resolvedBusinessDayId = activeDay._id;
+        }
       }
       if (!resolvedShiftId) {
         const activeShift = await Shift.findOne({
+          workspaceId,
+          companyId,
           branchId,
           status: { $in: ["open", "closing"] },
         })
-          .select("_id businessDayId")
+          .select("_id businessDayId istDate date status")
           .session(session);
-        if (activeShift) {
+        if (activeShift && isShiftForTodayIST(activeShift)) {
           resolvedShiftId = activeShift._id;
           if (!resolvedBusinessDayId && activeShift.businessDayId) {
             resolvedBusinessDayId = activeShift.businessDayId;
@@ -107,37 +127,45 @@ const createCashTransaction = async (workspaceId, companyId, userId, payload, op
       }
     }
 
-    // 2a. PRE-FLIGHT: For DEBIT (cash going OUT), validate denomination sufficiency
-    //     This check runs BEFORE any journal posting to prevent partial writes.
-    const processedDenominations = (denominations || []).map((d) => ({
-      denomination: d.denomination,
-      quantity: d.quantity || 0,
-      subtotal: d.denomination * (d.quantity || 0),
-    }));
+    // 2. Resolve & strictly validate active denominations BEFORE any GL posting or balance mutation!
+    let activeDenominations = [];
+    const hasExplicitDenoms =
+      Array.isArray(denominations) &&
+      denominations.some((d) => Number(d?.quantity !== undefined ? d.quantity : d?.count) > 0);
 
-    if (direction === CASH_TRANSACTION_DIRECTION.DEBIT) {
+    if (hasExplicitDenoms) {
+      const { denominations: validated } = validateDenominationArray(denominations, {
+        expectedAmount: payload.skipDenomSumMatch ? null : numericAmount,
+        requireNonEmpty: true,
+        label: "cash denominations",
+      });
+      activeDenominations = validated;
+    } else if (numericAmount > 0) {
+      activeDenominations = branchCashRepository.decomposeCashAmount(numericAmount);
+    }
+
+    // Pre-flight sufficiency check on the EXACT activeDenominations that will be subtracted
+    if (direction === CASH_TRANSACTION_DIRECTION.DEBIT && activeDenominations.length > 0) {
       if (partition === "running") {
         await branchCashRepository.validateSufficientRunningDenominations(
           branchId,
           companyId,
-          processedDenominations,
+          activeDenominations,
           { session }
         );
       } else {
         await branchCashRepository.validateSufficientFrozenDenominations(
           branchId,
           companyId,
-          processedDenominations,
+          activeDenominations,
           { session }
         );
       }
     }
 
-    // 2. Resolve the counterparty (offset) ledger account
+    // 3. Resolve counterparty (offset) ledger account
     let offsetLedgerAccountId = null;
-
     if (counterpartyAccountId) {
-      // User explicitly provided a counterparty account
       const acct = await Account.findOne({
         _id: counterpartyAccountId,
         companyId,
@@ -145,196 +173,220 @@ const createCashTransaction = async (workspaceId, companyId, userId, payload, op
       }).session(session);
       if (!acct) throw new ApiError(400, "Counterparty account not found");
       offsetLedgerAccountId = acct._id;
+    } else if (transactionType === "EXPENSE") {
+      const expenseAccount = await findOrCreateSystemAccount(
+        workspaceId,
+        companyId,
+        userId,
+        "CASH_EXPENSE",
+        "Cash Expenses",
+        "EXPENSE",
+        "EXPENSE",
+        "CASH_EXPENSE_GRP",
+        "Cash Expenses",
+        session
+      );
+      offsetLedgerAccountId = expenseAccount._id;
+    } else if (transactionType === "PETTY_CASH") {
+      const pettyAccount = await findOrCreateSystemAccount(
+        workspaceId,
+        companyId,
+        userId,
+        "PETTY_CASH_EXP",
+        "Petty Cash Expenses",
+        "EXPENSE",
+        "EXPENSE",
+        "PETTY_CASH_GRP",
+        "Petty Cash",
+        session
+      );
+      offsetLedgerAccountId = pettyAccount._id;
     } else {
-      // Auto-resolve based on transaction type
-      if (transactionType === "EXPENSE") {
-        const expenseAccount = await findOrCreateSystemAccount(
-          workspaceId, companyId, userId,
-          "CASH_EXPENSE", "Cash Expenses",
-          "EXPENSE", "EXPENSE",
-          "CASH_EXPENSE_GRP", "Cash Expenses",
+      throw new ApiError(
+        400,
+        `counterpartyAccountId is required for transaction type: ${transactionType}`
+      );
+    }
+
+    // 4. Generate atomic transaction & voucher numbers
+    const transactionNumber =
+      payload.transactionNumber ||
+      (await cashTransactionRepository.getNextTransactionNumber(companyId, workspaceId, {
+        session,
+      }));
+
+    let journalVoucherId = payload.existingJournalVoucherId || null;
+
+    // Allow parent modules (e.g., Expense) to pass their own already-posted JV so there is zero double-entry!
+    if (!journalVoucherId && !payload.skipJournalPosting) {
+      const voucherNumber =
+        payload.voucherNumber ||
+        (await voucherNumberService.generateVoucherNumber(companyId, workspaceId, voucherType, {
           session,
-        );
-        offsetLedgerAccountId = expenseAccount._id;
-      } else if (transactionType === "PETTY_CASH") {
-        const pettyAccount = await findOrCreateSystemAccount(
-          workspaceId, companyId, userId,
-          "PETTY_CASH_EXP", "Petty Cash Expenses",
-          "EXPENSE", "EXPENSE",
-          "PETTY_CASH_GRP", "Petty Cash",
-          session,
-        );
-        offsetLedgerAccountId = pettyAccount._id;
+        }));
+
+      const txNarration = narration || `${transactionType} - ${transactionNumber}`;
+      const lines =
+        direction === CASH_TRANSACTION_DIRECTION.CREDIT
+          ? [
+              {
+                workspaceId,
+                companyId,
+                accountId: cashLedgerAccountId,
+                debit: numericAmount,
+                credit: 0,
+                narration: txNarration,
+              },
+              {
+                workspaceId,
+                companyId,
+                accountId: offsetLedgerAccountId,
+                debit: 0,
+                credit: numericAmount,
+                narration: txNarration,
+              },
+            ]
+          : [
+              {
+                workspaceId,
+                companyId,
+                accountId: offsetLedgerAccountId,
+                debit: numericAmount,
+                credit: 0,
+                narration: txNarration,
+              },
+              {
+                workspaceId,
+                companyId,
+                accountId: cashLedgerAccountId,
+                debit: 0,
+                credit: numericAmount,
+                narration: txNarration,
+              },
+            ];
+
+      const journalVoucher = await journalVoucherRepository.createVoucher(
+        {
+          workspaceId,
+          companyId,
+          voucherNumber,
+          voucherDate: new Date(transactionDate),
+          voucherType,
+          referenceNumber: referenceNumber || null,
+          narration: txNarration,
+          totalDebit: numericAmount,
+          totalCredit: numericAmount,
+          createdBy: userId,
+        },
+        { session }
+      );
+
+      const savedLines = await journalLineRepository.createLines(
+        lines.map((l) => ({ ...l, voucherId: journalVoucher._id })),
+        { session }
+      );
+
+      await journalPostingService.postJournalVoucher(
+        journalVoucher._id,
+        companyId,
+        workspaceId,
+        userId,
+        { session, preLoadedVoucher: journalVoucher, preLoadedLines: savedLines }
+      );
+      journalVoucherId = journalVoucher._id;
+    }
+
+    // 5. Update branch cash running/frozen denomination balance
+    if (activeDenominations.length > 0) {
+      if (direction === CASH_TRANSACTION_DIRECTION.CREDIT) {
+        if (partition === "running") {
+          await branchCashRepository.addRunningDenominations(
+            branchId,
+            companyId,
+            activeDenominations,
+            userId,
+            { session, workspaceId }
+          );
+        } else {
+          await branchCashRepository.addFrozenDenominations(
+            branchId,
+            companyId,
+            activeDenominations,
+            userId,
+            { session }
+          );
+        }
       } else {
-        // CASH_IN, CASH_OUT, OTHER require counterpartyAccountId
-        throw new ApiError(
-          400,
-          `counterpartyAccountId is required for transaction type: ${transactionType}`,
-        );
+        if (partition === "running") {
+          await branchCashRepository.subtractRunningDenominations(
+            branchId,
+            companyId,
+            activeDenominations,
+            userId,
+            { session }
+          );
+        } else {
+          await branchCashRepository.subtractFrozenDenominations(
+            branchId,
+            companyId,
+            activeDenominations,
+            userId,
+            { session }
+          );
+        }
       }
     }
 
-    // 3. Generate unique transaction number
-    const transactionNumber = payload.transactionNumber || await cashTransactionRepository.getNextTransactionNumber(
-      companyId,
-      workspaceId,
-      { session },
-    );
-
-    // 4. Generate journal voucher number
-    const voucherNumber = payload.voucherNumber || await voucherNumberService.generateVoucherNumber(
-      companyId,
-      workspaceId,
-      VOUCHER_TYPE.JOURNAL,
-      { session },
-    );
-
-    const txNarration = narration || `${transactionType} - ${transactionNumber}`;
-
-    // 5. Build journal lines
-    // CREDIT direction: Cash A/c Dr, Offset A/c Cr (money comes into cash)
-    // DEBIT  direction: Offset A/c Dr, Cash A/c Cr (money goes out of cash)
-    let lines;
-    if (direction === CASH_TRANSACTION_DIRECTION.CREDIT) {
-      lines = [
-        {
-          workspaceId,
-          companyId,
-          accountId: cashLedgerAccountId,
-          debit: amount,
-          credit: 0,
-          narration: txNarration,
-        },
-        {
-          workspaceId,
-          companyId,
-          accountId: offsetLedgerAccountId,
-          debit: 0,
-          credit: amount,
-          narration: txNarration,
-        },
-      ];
-    } else {
-      lines = [
-        {
-          workspaceId,
-          companyId,
-          accountId: offsetLedgerAccountId,
-          debit: amount,
-          credit: 0,
-          narration: txNarration,
-        },
-        {
-          workspaceId,
-          companyId,
-          accountId: cashLedgerAccountId,
-          debit: 0,
-          credit: amount,
-          narration: txNarration,
-        },
-      ];
-    }
-
-    // 6. Create journal voucher
-    const journalVoucher = await journalVoucherRepository.createVoucher(
+    // 6. Save authoritative CashTransaction record
+    const cashTransaction = await cashTransactionRepository.createCashTransaction(
       {
         workspaceId,
         companyId,
-        voucherNumber,
-        voucherDate: new Date(transactionDate),
-        voucherType: VOUCHER_TYPE.JOURNAL,
+        transactionNumber,
+        transactionDate: new Date(transactionDate),
+        branchId,
+        cashPartition: partition,
+        sourceType,
+        sourceId,
+        transactionType,
+        direction,
+        amount: numericAmount,
         referenceNumber: referenceNumber || null,
-        narration: txNarration,
-        totalDebit: amount,
-        totalCredit: amount,
+        narration: narration || null,
+        counterpartyAccountId: offsetLedgerAccountId,
+        journalVoucherId,
+        cashLedgerAccountId,
+        settlementStatus,
+        shiftId: resolvedShiftId,
+        businessDayId: resolvedBusinessDayId,
+        denominations: activeDenominations,
+        status: CASH_TRANSACTION_STATUS.POSTED,
+        postedAt: new Date(),
+        postedBy: userId,
         createdBy: userId,
       },
-      { session },
-    );
-
-    // 7. Add voucherId to lines and save
-    const linesWithVoucher = lines.map((l) => ({ ...l, voucherId: journalVoucher._id }));
-    const savedLines = await journalLineRepository.createLines(linesWithVoucher, { session });
-
-    // 8. Post the voucher immediately
-    await journalPostingService.postJournalVoucher(
-      journalVoucher._id,
-      companyId,
-      workspaceId,
-      userId,
-      { session, preLoadedVoucher: journalVoucher, preLoadedLines: savedLines },
-    );
-
-    // 9. Save the Cash Transaction record
-    const txPayload = {
-      workspaceId,
-      companyId,
-      transactionNumber,
-      transactionDate: new Date(transactionDate),
-      branchId,
-      cashPartition: partition,
-      transactionType,
-      direction,
-      amount,
-      referenceNumber: referenceNumber || null,
-      narration: narration || null,
-      counterpartyAccountId: offsetLedgerAccountId,
-      journalVoucherId: journalVoucher._id,
-      cashLedgerAccountId,
-      settlementStatus,
-      shiftId: resolvedShiftId,
-      businessDayId: resolvedBusinessDayId,
-      status: CASH_TRANSACTION_STATUS.POSTED,
-      postedAt: new Date(),
-      postedBy: userId,
-      createdBy: userId,
-    };
-
-    // 10. Update branch cash running/frozen denomination balance
-    let activeDenominations = processedDenominations;
-    if ((!activeDenominations || activeDenominations.length === 0 || activeDenominations.every(d => Number(d.quantity) === 0)) && Number(amount) > 0) {
-      activeDenominations = branchCashRepository.decomposeCashAmount(amount);
-    }
-
-    if (activeDenominations && activeDenominations.length > 0) {
-      if (direction === CASH_TRANSACTION_DIRECTION.CREDIT) {
-        if (partition === "running") {
-          await branchCashRepository.addRunningDenominations(branchId, companyId, activeDenominations, userId, { session });
-        } else {
-          await branchCashRepository.addFrozenDenominations(branchId, companyId, activeDenominations, userId, { session });
-        }
-      } else {
-        if (partition === "running") {
-          await branchCashRepository.subtractRunningDenominations(branchId, companyId, activeDenominations, userId, { session });
-        } else {
-          await branchCashRepository.subtractFrozenDenominations(branchId, companyId, activeDenominations, userId, { session });
-        }
-      }
-      txPayload.denominations = activeDenominations;
-    }
-
-    const cashTransaction = await cashTransactionRepository.createCashTransaction(
-      txPayload,
-      { session },
+      { session }
     );
 
     if (!providedSession) {
       await session.commitTransaction();
-      session.endSession();
     }
 
     return getCashTransactionById(
       cashTransaction._id,
       companyId,
       workspaceId,
-      providedSession ? { session } : {},
+      providedSession ? { session } : {}
     );
   } catch (error) {
-    if (!providedSession) {
+    if (!providedSession && (typeof session.inTransaction === "function" ? session.inTransaction() : true)) {
       await session.abortTransaction();
-      session.endSession();
     }
     throw error;
+  } finally {
+    if (!providedSession) {
+      session.endSession();
+    }
   }
 };
 
@@ -347,7 +399,7 @@ const getCashTransactions = async (workspaceId, companyId, query = {}) => {
     workspaceId,
     companyId,
     filters,
-    { page, limit, sort, sortBy, sortOrder, all: all === "true" || all === true },
+    { page, limit, sort, sortBy, sortOrder, all: all === "true" || all === true }
   );
 
   return {
@@ -377,11 +429,21 @@ const getCashTransactionById = async (id, companyId, workspaceId, options = {}) 
 };
 
 // ---------------------------------------------------------------------------
-// CANCEL CASH TRANSACTION
+// CANCEL CASH TRANSACTION (Parent-Owns-Child + Settled/Closing Guards)
 // ---------------------------------------------------------------------------
-const cancelCashTransaction = async (id, companyId, workspaceId, userId, payload) => {
-  const session = await mongoose.startSession();
-  session.startTransaction();
+const cancelCashTransaction = async (
+  id,
+  companyId,
+  workspaceId,
+  userId,
+  payload = {},
+  options = {}
+) => {
+  const providedSession = options.session;
+  const session = providedSession || (await mongoose.startSession());
+  if (!providedSession) {
+    session.startTransaction();
+  }
 
   try {
     const cashTransaction = await mongoose
@@ -397,11 +459,69 @@ const cancelCashTransaction = async (id, companyId, workspaceId, userId, payload
       throw new ApiError(400, "Cash Transaction is already cancelled");
     }
 
-    if (cashTransaction.settlementStatus === CASH_SETTLEMENT_STATUS.SETTLED) {
+    // Parent-Owns-Child guard: prevent cancelling child CashTransactions independently from treasury UI/API
+    if (
+      !options.allowParentCancel &&
+      cashTransaction.sourceType &&
+      PARENT_OWNED_CASH_SOURCE_TYPES.has(cashTransaction.sourceType)
+    ) {
       throw new ApiError(
-        400,
+        409,
+        `Cannot cancel this cash transaction directly because it belongs to ${cashTransaction.sourceType}. Cancel it from the parent record instead.`
+      );
+    }
+
+    if (cashTransaction.settlementStatus === CASH_SETTLEMENT_STATUS.SETTLED) {
+      const err = new ApiError(
+        409,
         "Cannot cancel a cash transaction that has already been settled in Business Day Close."
       );
+      err.code = "CASH_TRANSACTION_ALREADY_SETTLED";
+      throw err;
+    }
+
+    // Block cancelling a pending running-drawer transaction whose Shift or BusinessDay is closing/closed
+    if (
+      !options.skipSessionGuard &&
+      cashTransaction.cashPartition === "running" &&
+      cashTransaction.settlementStatus === CASH_SETTLEMENT_STATUS.PENDING_DAY_CLOSE
+    ) {
+      if (cashTransaction.businessDayId) {
+        const day = await BusinessDay.findById(cashTransaction.businessDayId)
+          .select("status")
+          .session(session);
+        if (day && day.status !== "open") {
+          const err = new ApiError(
+            409,
+            day.status === "closing"
+              ? "Cannot cancel: Business Day closing is currently in progress."
+              : "Cannot cancel: Business Day is already closed."
+          );
+          err.code =
+            day.status === "closing"
+              ? "BUSINESS_DAY_CLOSING_IN_PROGRESS"
+              : "BUSINESS_DAY_CLOSED";
+          throw err;
+        }
+      }
+      if (cashTransaction.shiftId) {
+        const shift = await Shift.findById(cashTransaction.shiftId)
+          .select("status")
+          .session(session);
+        if (shift && shift.status !== "open") {
+          const err = new ApiError(
+            409,
+            shift.status === "closing"
+              ? "Cannot cancel: Shift closing is currently in progress."
+              : "Cannot cancel: Shift is already closed."
+          );
+          err.code =
+            shift.status === "closing"
+              ? "SHIFT_CLOSING_IN_PROGRESS"
+              : "SHIFT_CLOSED";
+          throw err;
+        }
+      }
     }
 
     if (cashTransaction.status === CASH_TRANSACTION_STATUS.POSTED) {
@@ -412,7 +532,14 @@ const cancelCashTransaction = async (id, companyId, workspaceId, userId, payload
 
       if (denoms.length > 0 && cashTransaction.branchId) {
         if (cashTransaction.direction === CASH_TRANSACTION_DIRECTION.CREDIT) {
+          // Validate sufficiency BEFORE subtracting on CREDIT cancel (never clamp to 0!)
           if (partition === "running") {
+            await branchCashRepository.validateSufficientRunningDenominations(
+              cashTransaction.branchId,
+              companyId,
+              denoms,
+              { session }
+            );
             await branchCashRepository.subtractRunningDenominations(
               cashTransaction.branchId,
               companyId,
@@ -421,6 +548,12 @@ const cancelCashTransaction = async (id, companyId, workspaceId, userId, payload
               { session }
             );
           } else {
+            await branchCashRepository.validateSufficientFrozenDenominations(
+              cashTransaction.branchId,
+              companyId,
+              denoms,
+              { session }
+            );
             await branchCashRepository.subtractFrozenDenominations(
               cashTransaction.branchId,
               companyId,
@@ -436,7 +569,7 @@ const cancelCashTransaction = async (id, companyId, workspaceId, userId, payload
               companyId,
               denoms,
               userId,
-              { session }
+              { session, workspaceId }
             );
           } else {
             await branchCashRepository.addFrozenDenominations(
@@ -450,18 +583,17 @@ const cancelCashTransaction = async (id, companyId, workspaceId, userId, payload
         }
       }
 
-      if (cashTransaction.journalVoucherId) {
+      if (cashTransaction.journalVoucherId && !options.skipJournalCancel) {
         await journalCancellationService.cancelJournalVoucher(
           cashTransaction.journalVoucherId,
           companyId,
           workspaceId,
           userId,
-          { session }
+          { session, reason: payload?.reason || "Cash transaction cancelled" }
         );
       }
     }
 
-    // Update the cash transaction status atomically inside the session
     await mongoose.model("CashTransaction").updateOne(
       { _id: cashTransaction._id },
       {
@@ -475,16 +607,25 @@ const cancelCashTransaction = async (id, companyId, workspaceId, userId, payload
       { session }
     );
 
-    await session.commitTransaction();
-    session.endSession();
+    if (!providedSession) {
+      await session.commitTransaction();
+    }
 
-    return getCashTransactionById(cashTransaction._id, companyId, workspaceId);
+    return getCashTransactionById(
+      cashTransaction._id,
+      companyId,
+      workspaceId,
+      providedSession ? { session } : {}
+    );
   } catch (error) {
-    try {
+    if (!providedSession && (typeof session.inTransaction === "function" ? session.inTransaction() : true)) {
       await session.abortTransaction();
-    } catch (_) { /* already committed or aborted */ }
-    session.endSession();
+    }
     throw error;
+  } finally {
+    if (!providedSession) {
+      session.endSession();
+    }
   }
 };
 
@@ -494,6 +635,3 @@ export default {
   getCashTransactionById,
   cancelCashTransaction,
 };
-
-
-

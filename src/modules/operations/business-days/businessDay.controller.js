@@ -19,6 +19,8 @@ import {
   abortBusinessDayClose as abortBusinessDayCloseService,
   aggregateBusinessDayUpiCollections,
 } from "./businessDay.service.js";
+import { getISTDayBounds, getTodayISTString } from "../../../utils/istDate.js";
+import { getSessionISTDate, isBusinessDayForTodayIST } from "../shared/sessionGuard.js";
 
 // ── Shared helpers (reused from shift summary logic) ─────────────────────────
 
@@ -392,9 +394,8 @@ export const listBusinessDays = asyncHandler(async (req, res, next) => {
 
   if (branchId) filter.branchId = branchId;
   if (date) {
-    const d = new Date(date);
-    const canonical = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
-    filter.businessDate = canonical;
+    const { dateStr, dateFilter } = getISTDayBounds(date);
+    filter.$or = [{ istDate: dateStr }, { businessDate: dateFilter }];
   }
   if (status && status !== "all") filter.status = status;
 
@@ -440,6 +441,9 @@ export const getOpenBusinessDay = asyncHandler(async (req, res, next) => {
     success: true,
     data: {
       ...businessDay.toObject(),
+      istDate: getSessionISTDate(businessDay, "businessDate"),
+      todayIST: getTodayISTString(),
+      isExpired: !isBusinessDayForTodayIST(businessDay),
       currentOpenShift: activeShift || null,
       currentActiveShift: activeShift || null,
     },
@@ -580,10 +584,9 @@ export const getBusinessDaySummary = asyncHandler(async (req, res, next) => {
   });
 
   const branchId = businessDay.branchId?._id || businessDay.branchId;
-  const startOfDay = new Date(businessDay.businessDate);
-  startOfDay.setUTCHours(0, 0, 0, 0);
-  const endOfDay = new Date(businessDay.businessDate);
-  endOfDay.setUTCHours(23, 59, 59, 999);
+  const { startOfDay, endOfDay } = getISTDayBounds(
+    businessDay.istDate || businessDay.businessDate
+  );
 
   const bankSlipConditions = [{ businessDayId: businessDay._id }];
   if (branchId) {

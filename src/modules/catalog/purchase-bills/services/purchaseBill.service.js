@@ -26,6 +26,7 @@ import BankAccount from "../../../finance/treasury/bank-management/bank-accounts
 import bankTransactionService from "../../../finance/treasury/bank-management/bank-transactions/services/bankTransaction.service.js";
 import interCompanyService from "../../../inter-company/services/interCompany.service.js";
 import inventoryAccountingService from "../../../finance/inventory-accounting/inventoryAccounting.service.js";
+import { getISTFinancialYearCode, getISTParts } from "../../../../utils/istDate.js";
 
 const resolveSupplierPaymentCashAccount = async (workspaceId, companyId, branchId = null) => {
   if (branchId) {
@@ -443,25 +444,14 @@ const createPurchaseBill = async (workspaceId, companyId, userId, payload) => {
   }
   const financialPeriodId = period ? period._id : null;
 
-  // Calculate Financial Year string
+  // Calculate Financial Year string (strictly IST)
   let fyString;
   if (period && period.startDate && period.endDate) {
-    const startYear = new Date(period.startDate).getFullYear();
-    const endYear = new Date(period.endDate).getFullYear();
+    const startYear = getISTParts(period.startDate).year;
+    const endYear = getISTParts(period.endDate).year;
     fyString = `${startYear.toString().slice(-2)}${endYear.toString().slice(-2)}`;
   } else {
-    const saleDate = invoiceDate ? new Date(invoiceDate) : new Date();
-    const month = saleDate.getMonth();
-    const year = saleDate.getFullYear();
-    let startYear, endYear;
-    if (month >= 3) {
-      startYear = year;
-      endYear = year + 1;
-    } else {
-      startYear = year - 1;
-      endYear = year;
-    }
-    fyString = `${startYear.toString().slice(-2)}${endYear.toString().slice(-2)}`;
+    fyString = getISTFinancialYearCode(invoiceDate ? new Date(invoiceDate) : new Date());
   }
 
   let sequenceNo = 1;
@@ -960,11 +950,10 @@ const ingestPurchaseBill = async (billId, workspaceId, companyId, branchId, user
 
         if (modeUpper === "CASH") {
           try {
-            const branchCash =
-              (effectiveBranchId
-                ? await BranchCash.findOne({ workspaceId, companyId, branchId: effectiveBranchId, isActive: true })
-                : null) ||
-              (await BranchCash.findOne({ workspaceId, companyId, isActive: true }));
+            // Strictly scope to the bill's branch (never silently deduct cash from an unrelated branch!)
+            const branchCash = effectiveBranchId
+              ? await BranchCash.findOne({ workspaceId, companyId, branchId: effectiveBranchId, isActive: true })
+              : await BranchCash.findOne({ workspaceId, companyId, isActive: true });
 
             if (branchCash && branchCash.ledgerAccountId) {
               let paidDenomsToCut = normalizeCashDenominations(bill.cashDenominations);
@@ -1005,6 +994,8 @@ const ingestPurchaseBill = async (billId, workspaceId, companyId, branchId, user
                 userId
               );
 
+              // Post direct BCASH payment JV AND explicitly mark CashTransaction DIRECT
+              // (fixes Bug C1 double-sweep in consolidateBusinessDayCash!)
               const cashJv = await journalVoucherService.createJournalVoucher(workspaceId, companyId, userId, {
                 lines: [
                   {
@@ -1028,8 +1019,14 @@ const ingestPurchaseBill = async (billId, workspaceId, companyId, branchId, user
               });
 
               try {
+                const { default: sequenceCounterService } = await import(
+                  "../../../finance/shared/sequenceCounter.service.js"
+                );
+                const { CASH_SETTLEMENT_STATUS, CASH_SOURCE_TYPE } = await import(
+                  "../../../finance/treasury/cash-management/cash-transactions/constants/cashTransaction.constant.js"
+                );
                 const cashOutAmount = hasExactSaleDenoms ? paidDenomTotal : leg.amount;
-                const txNumber = await cashTransactionRepository.getNextTransactionNumber(companyId, workspaceId);
+                const txNumber = await sequenceCounterService.generateFormattedNumber(companyId, "CT", "CT");
                 await cashTransactionRepository.createCashTransaction({
                   workspaceId,
                   companyId,
@@ -1037,12 +1034,16 @@ const ingestPurchaseBill = async (billId, workspaceId, companyId, branchId, user
                   transactionDate: paymentVoucherDate,
                   branchId: branchCash.branchId,
                   cashPartition: "running",
+                  sourceType: CASH_SOURCE_TYPE.PURCHASE_BILL,
+                  sourceId: bill._id,
                   transactionType: "CASH_OUT",
                   direction: "DEBIT",
                   amount: cashOutAmount,
                   referenceNumber: bill.purchaseBillNo,
                   narration: `Cash paid for Purchase Bill ${bill.purchaseBillNo}`,
                   counterpartyAccountId: supplier.ledgerAccountId,
+                  cashLedgerAccountId: branchCash.ledgerAccountId,
+                  settlementStatus: CASH_SETTLEMENT_STATUS.DIRECT,
                   journalVoucherId: cashJv?._id || null,
                   denominations: paidDenomsToCut,
                   status: "POSTED",
@@ -1052,7 +1053,7 @@ const ingestPurchaseBill = async (billId, workspaceId, companyId, branchId, user
                 });
 
                 if (hasExactSaleDenoms && changeDenomTotal > 0 && changeDenomsToAdd.length > 0) {
-                  const changeTxNumber = await cashTransactionRepository.getNextTransactionNumber(companyId, workspaceId);
+                  const changeTxNumber = await sequenceCounterService.generateFormattedNumber(companyId, "CT", "CT");
                   await cashTransactionRepository.createCashTransaction({
                     workspaceId,
                     companyId,
@@ -1060,12 +1061,16 @@ const ingestPurchaseBill = async (billId, workspaceId, companyId, branchId, user
                     transactionDate: paymentVoucherDate,
                     branchId: branchCash.branchId,
                     cashPartition: "running",
+                    sourceType: CASH_SOURCE_TYPE.PURCHASE_BILL,
+                    sourceId: bill._id,
                     transactionType: "CASH_IN",
                     direction: "CREDIT",
                     amount: changeDenomTotal,
                     referenceNumber: bill.purchaseBillNo,
                     narration: `Change received for Purchase Bill ${bill.purchaseBillNo}`,
                     counterpartyAccountId: supplier.ledgerAccountId,
+                    cashLedgerAccountId: branchCash.ledgerAccountId,
+                    settlementStatus: CASH_SETTLEMENT_STATUS.DIRECT,
                     journalVoucherId: cashJv?._id || null,
                     denominations: changeDenomsToAdd,
                     status: "POSTED",
@@ -1263,6 +1268,25 @@ const payPurchaseBill = async (billId, workspaceId, companyId, userId, payload) 
   if (!bill) {
     throw new ApiError(404, "Purchase bill not found");
   }
+  if (bill.status === "CANCELLED") {
+    throw new ApiError(400, "Cannot record payment against a cancelled purchase bill");
+  }
+
+  const payAmt = roundCurrency(Number(amount) || 0);
+  if (!Number.isFinite(payAmt) || payAmt <= 0) {
+    throw new ApiError(400, "Payment amount must be greater than zero");
+  }
+  const currentDue = roundCurrency(
+    bill.amountDue !== undefined && bill.amountDue !== null
+      ? Number(bill.amountDue)
+      : Math.max(0, (Number(bill.grandTotal) || 0) - (Number(bill.amountPaid) || 0))
+  );
+  if (payAmt > currentDue + 0.01) {
+    throw new ApiError(
+      400,
+      `Payment amount (₹${payAmt.toFixed(2)}) exceeds remaining bill due (₹${currentDue.toFixed(2)})`
+    );
+  }
 
   const supplier = await Supplier.findById(bill.supplierId);
   if (!supplier || !supplier.ledgerAccountId) {
@@ -1281,22 +1305,20 @@ const payPurchaseBill = async (billId, workspaceId, companyId, userId, payload) 
     throw new ApiError(400, "Payment source account (Cash/Bank) could not be determined");
   }
 
-  // 1. Update Bill Paid Amounts
-  const newAmountPaid = (bill.amountPaid || 0) + Number(amount);
-  const newAmountDue = Math.max(0, (bill.grandTotal || 0) - newAmountPaid);
-  
+  // 1. Update Bill Paid Amounts (using float-safe rounding)
+  const newAmountPaid = roundCurrency((Number(bill.amountPaid) || 0) + payAmt);
+  const newAmountDue = Math.max(0, roundCurrency((Number(bill.grandTotal) || 0) - newAmountPaid));
+
   const updateData = {
-    amountPaid: newAmountPaid, 
-    amountDue: newAmountDue 
+    amountPaid: newAmountPaid,
+    amountDue: newAmountDue,
   };
 
-  // If the bill is fully paid, change status to PAID
-  if (newAmountDue === 0) {
+  if (newAmountDue <= 0.01) {
+    updateData.amountDue = 0;
     updateData.status = "PAID";
   } else if (bill.status === "RECEIVED") {
-    // Optionally change to partially paid, but for now we keep it as RECEIVED or set to PARTIALLY_PAID
-    // The user specifically requested to change to PAID when from received.
-    updateData.status = "PARTIALLY_PAID"; 
+    updateData.status = "PARTIALLY_PAID";
   }
 
   const updatedBill = await purchaseBillRepository.updatePurchaseBill(

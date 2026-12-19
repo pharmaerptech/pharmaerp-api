@@ -29,6 +29,7 @@ import { VOUCHER_TYPE } from "../../../finance/journal-vouchers/constants/vouche
 import { VOUCHER_STATUS } from "../../../finance/journal-vouchers/constants/voucherStatus.constant.js";
 import interCompanyService from "../../../inter-company/services/interCompany.service.js";
 import inventoryAccountingService from "../../../finance/inventory-accounting/inventoryAccounting.service.js";
+import { getISTRange } from "../../../../utils/istDate.js";
 import {
   stripScrapBatchTags,
   upsertIsolatedScrapBatch,
@@ -2319,14 +2320,13 @@ const getPurchaseReturns = async (
   }
 
   if (filters.startDate || filters.endDate) {
+    const { start, end } = getISTRange(filters.startDate, filters.endDate);
     query.returnDate = {};
     if (filters.startDate) {
-      query.returnDate.$gte = new Date(filters.startDate);
+      query.returnDate.$gte = start;
     }
     if (filters.endDate) {
-      const eod = new Date(filters.endDate);
-      eod.setHours(23, 59, 59, 999);
-      query.returnDate.$lte = eod;
+      query.returnDate.$lte = end;
     }
   }
 

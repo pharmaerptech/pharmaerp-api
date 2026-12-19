@@ -8,6 +8,8 @@ import BusinessDay from "../../src/modules/operations/business-days/businessDay.
 import { Shift } from "../../src/modules/operations/shifts/shift.model.js";
 
 import cashTransactionService from "../../src/modules/finance/treasury/cash-management/cash-transactions/services/cashTransaction.service.js";
+import { getTodayISTString } from "../../src/utils/istDate.js";
+import sequenceCounterService from "../../src/modules/finance/shared/sequenceCounter.service.js";
 import cashTransactionRepository from "../../src/modules/finance/treasury/cash-management/cash-transactions/repositories/cashTransaction.repository.js";
 import branchCashRepository from "../../src/modules/finance/treasury/cash-management/branch-cash/repositories/branchCash.repository.js";
 import branchCashService from "../../src/modules/finance/treasury/cash-management/branch-cash/services/branchCash.service.js";
@@ -222,7 +224,7 @@ describe("Task 5: Operational Cash Isolation via SYS-COUNTER-CASH Clearing Accou
 
     jest.spyOn(Shift, "findOne").mockReturnValue({
       select: jest.fn().mockReturnThis(),
-      session: jest.fn().mockResolvedValue({ _id: shiftId, businessDayId, status: "open" }),
+      session: jest.fn().mockResolvedValue({ _id: shiftId, businessDayId, status: "open", istDate: getTodayISTString() }),
     });
     jest.spyOn(Shift, "updateOne").mockResolvedValue({});
     jest.spyOn(branchCashRepository, "validateSufficientRunningDenominations").mockResolvedValue(true);
@@ -246,7 +248,8 @@ describe("Task 5: Operational Cash Isolation via SYS-COUNTER-CASH Clearing Accou
       return null;
     });
     jest.spyOn(voucherNumberService, "generateVoucherNumber").mockResolvedValue("PAY-001");
-    jest.spyOn(cashTransactionRepository, "getNextTransactionNumber").mockResolvedValue("CT-WD-001");
+    jest.spyOn(sequenceCounterService, "generateFormattedNumber").mockResolvedValue("CT-WD-001");
+    jest.spyOn(branchCashRepository, "pushFrozenLedgerEntry").mockResolvedValue({});
     jest.spyOn(journalVoucherRepository, "createVoucher").mockResolvedValue({ _id: new mongoose.Types.ObjectId() });
     const createLinesSpy = jest.spyOn(journalLineRepository, "createLines").mockResolvedValue([]);
     jest.spyOn(journalPostingService, "postJournalVoucher").mockResolvedValue({});
@@ -275,7 +278,7 @@ describe("Task 5: Operational Cash Isolation via SYS-COUNTER-CASH Clearing Accou
       })
     );
 
-    // 2. Frozen withdrawal -> direct BCASH-xxxx, no counter clearing
+    // 2. Frozen withdrawal -> direct BCASH-xxxx, DIRECT CashTransaction (no counter clearing)
     createLinesSpy.mockClear();
     ctCreateSpy.mockClear();
     await branchCashService.withdrawCash(workspaceId, companyId, userId, {
@@ -288,7 +291,14 @@ describe("Task 5: Operational Cash Isolation via SYS-COUNTER-CASH Clearing Accou
 
     const frozenLines = createLinesSpy.mock.calls[0][0];
     expect(frozenLines[1].accountId).toEqual(branchCashAccId);
-    expect(ctCreateSpy).not.toHaveBeenCalled();
+    expect(ctCreateSpy).toHaveBeenCalledTimes(1);
+    expect(ctCreateSpy.mock.calls[0][0][0]).toEqual(
+      expect.objectContaining({
+        settlementStatus: "DIRECT",
+        cashLedgerAccountId: branchCashAccId,
+        cashPartition: "frozen",
+      })
+    );
   });
 
   it("branchCashService.postShiftAdjustment routes shortage/overage JV to SYS-COUNTER-CASH and marks CashTransaction PENDING_DAY_CLOSE", async () => {
@@ -307,6 +317,7 @@ describe("Task 5: Operational Cash Isolation via SYS-COUNTER-CASH Clearing Accou
       return null;
     });
     jest.spyOn(voucherNumberService, "generateVoucherNumber").mockResolvedValue("JV-ADJ-1");
+    jest.spyOn(sequenceCounterService, "generateFormattedNumber").mockResolvedValue("ADJ-2026-00001");
     jest.spyOn(journalVoucherRepository, "createVoucher").mockResolvedValue({ _id: new mongoose.Types.ObjectId() });
     const createLinesSpy = jest.spyOn(journalLineRepository, "createLines").mockResolvedValue([]);
     jest.spyOn(journalPostingService, "postJournalVoucher").mockResolvedValue({});
@@ -371,6 +382,7 @@ describe("Task 5: Operational Cash Isolation via SYS-COUNTER-CASH Clearing Accou
     });
 
     const cancelJvSpy = jest.spyOn(journalCancellationService, "cancelJournalVoucher").mockResolvedValue({});
+    const valRunSpy = jest.spyOn(branchCashRepository, "validateSufficientRunningDenominations").mockResolvedValue(true);
     const subDenomSpy = jest.spyOn(branchCashRepository, "subtractRunningDenominations").mockResolvedValue({});
     jest.spyOn(CashTransaction, "updateOne").mockResolvedValue({ modifiedCount: 1 });
     jest.spyOn(cashTransactionRepository, "findCashTransactionByIdCompanyAndWorkspace").mockResolvedValue({
@@ -381,7 +393,14 @@ describe("Task 5: Operational Cash Isolation via SYS-COUNTER-CASH Clearing Accou
       reason: "Void",
     });
 
-    expect(cancelJvSpy).toHaveBeenCalledWith(jvId, companyId, workspaceId, userId, { session: fakeSession });
+    expect(valRunSpy).toHaveBeenCalledWith(branchId, companyId, denoms, { session: fakeSession });
+    expect(cancelJvSpy).toHaveBeenCalledWith(
+      jvId,
+      companyId,
+      workspaceId,
+      userId,
+      expect.objectContaining({ session: fakeSession })
+    );
     expect(subDenomSpy).toHaveBeenCalledWith(branchId, companyId, denoms, userId, { session: fakeSession });
     expect(cancelled.status).toBe("CANCELLED");
   });

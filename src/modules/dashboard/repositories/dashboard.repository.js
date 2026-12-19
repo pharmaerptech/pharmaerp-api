@@ -22,6 +22,17 @@ import BankAccount from "../../finance/treasury/bank-management/bank-accounts/mo
 import Account from "../../finance/chart-of-accounts/models/account.model.js";
 import BankMaster from "../../platform/global-catalog/bank-master/models/bankMaster.model.js";
 import GstLedger from "../../finance/gst-ledger/models/gstLedger.model.js";
+import {
+  IST_OFFSET_MS,
+  getISTParts,
+  getISTDayBounds,
+  getISTMonthBounds,
+  getISTRange,
+} from "../../../utils/istDate.js";
+import {
+  isBusinessDayForTodayIST,
+  isShiftForTodayIST,
+} from "../../operations/shared/sessionDate.js";
 
 /**
  * Parse an expiry string like "MM/YY", "MM/YYYY", "YYYY-MM", or "YYYY-MM-DD"
@@ -61,11 +72,12 @@ const getDashboardOverview = async ({ workspaceId, companyId, branchId = null })
   const compObjectId = new mongoose.Types.ObjectId(companyId);
   const branchObjectId = branchId && mongoose.Types.ObjectId.isValid(branchId) ? new mongoose.Types.ObjectId(branchId) : null;
 
-  // Base scope filters
+  // Base scope filters (exclude Cancelled/DRAFT)
   const invoiceBaseFilter = {
     workspaceId: wsObjectId,
     companyId: compObjectId,
     isDeleted: false,
+    status: { $nin: ["Cancelled", "cancelled", "Draft", "DRAFT"] },
   };
   if (branchObjectId) {
     invoiceBaseFilter.branchId = branchObjectId;
@@ -75,7 +87,11 @@ const getDashboardOverview = async ({ workspaceId, companyId, branchId = null })
     workspaceId: wsObjectId,
     companyId: compObjectId,
     isDeleted: false,
+    status: { $nin: ["CANCELLED", "Cancelled", "DRAFT", "Draft"] },
   };
+  if (branchObjectId) {
+    purchaseBillBaseFilter.branchId = branchObjectId;
+  }
 
   const batchBaseFilter = {
     workspaceId: wsObjectId,
@@ -90,16 +106,13 @@ const getDashboardOverview = async ({ workspaceId, companyId, branchId = null })
     productFacilityBaseFilter.facility_id = branchObjectId;
   }
 
-  // Time boundaries
+  // Time boundaries (strictly IST)
   const now = new Date();
-  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-  const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
-
-  const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
-  const startOfLastMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1, 0, 0, 0, 0);
-  const endOfLastMonth = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999);
-
-  const sixMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 5, 1, 0, 0, 0, 0);
+  const { startOfDay: startOfToday, endOfDay: endOfToday } = getISTDayBounds(now);
+  const { year: istYear, month: istMonth, startOfMonth } = getISTMonthBounds(now);
+  const startOfLastMonth = new Date(Date.UTC(istYear, istMonth - 2, 1, 0, 0, 0, 0) - IST_OFFSET_MS);
+  const endOfLastMonth = new Date(Date.UTC(istYear, istMonth - 1, 0, 23, 59, 59, 999) - IST_OFFSET_MS);
+  const sixMonthsAgo = new Date(Date.UTC(istYear, istMonth - 6, 1, 0, 0, 0, 0) - IST_OFFSET_MS);
 
   // 1. Sales Aggregations (Today, This Month, Last Month, All Time)
   const salesAggPromise = SalesInvoice.aggregate([
@@ -262,9 +275,9 @@ const getDashboardOverview = async ({ workspaceId, companyId, branchId = null })
     .limit(5)
     .lean();
 
-  // 7. Active Shift status (if branch provided)
+  // 7. Active Shift status (lowercase "open" matches Shift schema enum!)
   const activeShiftPromise = branchObjectId
-    ? Shift.findOne({ branchId: branchObjectId, status: "OPEN" }).lean()
+    ? Shift.findOne({ branchId: branchObjectId, companyId: compObjectId, status: "open" }).lean()
     : null;
 
   // Execute all concurrent queries
@@ -560,10 +573,14 @@ export const getBranchDashboardData = async ({ workspaceId, companyId, branchId 
     if (branchDoc) branchObjectId = branchDoc._id;
   }
 
-  // Resolve Active Business Day
-  const activeBusinessDay = branchObjectId
+  // Resolve Active Business Day (must match today IST)
+  const rawActiveBusinessDay = branchObjectId
     ? await BusinessDay.findOne({ branchId: branchObjectId, status: { $regex: /^open$/i } }).lean()
     : null;
+  const activeBusinessDay =
+    rawActiveBusinessDay && isBusinessDayForTodayIST(rawActiveBusinessDay)
+      ? rawActiveBusinessDay
+      : null;
 
   // IST Date Boundaries (UTC+05:30)
   const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
@@ -922,9 +939,13 @@ export const getBranchDashboardData = async ({ workspaceId, companyId, branchId 
         : to.status,
   }));
 
-  // Shift & Cash Drawer Details
-  const isDayOpen = String(activeBusinessDay?.status || "").toLowerCase() === "open";
-  const isShiftLive = String(activeShift?.status || "").toLowerCase() === "open";
+  // Shift & Cash Drawer Details (only live if strictly for today IST)
+  const isDayOpen =
+    String(activeBusinessDay?.status || "").toLowerCase() === "open" &&
+    isBusinessDayForTodayIST(activeBusinessDay);
+  const isShiftLive =
+    String(activeShift?.status || "").toLowerCase() === "open" &&
+    isShiftForTodayIST(activeShift);
   const cashierName =
     activeShift?.openedBy?.fullName ||
     (activeShift?.openedBy?.firstName
@@ -940,7 +961,9 @@ export const getBranchDashboardData = async ({ workspaceId, companyId, branchId 
       })} - Active`
     : "Not Started";
 
-  const liveDrawerCash = branchCashDoc?.currentBalance ?? (activeShift?.cashSalesTotal ?? 0);
+  // Use canonical BranchCashBalance.runningTotal (currentBalance does not exist!)
+  const liveDrawerCash =
+    branchCashDoc?.runningTotal ?? (isShiftLive ? (activeShift?.openingFloatAmount ?? 0) : 0);
 
   return {
     branchInfo: {
@@ -1031,10 +1054,9 @@ const calculateTimeframeBoundaries = (timeframe = "THIS_MONTH", customStart = nu
   let dateRangeFormatted;
 
   if (customStart && customEnd) {
-    start = new Date(customStart);
-    if (String(customStart).length <= 10) start.setHours(0, 0, 0, 0);
-    end = new Date(customEnd);
-    if (String(customEnd).length <= 10) end.setHours(23, 59, 59, 999);
+    const customBounds = getISTRange(customStart, customEnd);
+    start = customBounds.start;
+    end = customBounds.end;
     const span = Math.max(1000, end.getTime() - start.getTime());
     prevEnd = new Date(start.getTime() - 1);
     prevStart = new Date(prevEnd.getTime() - span);

@@ -4,6 +4,11 @@ import app from "./app.js";
 import env from "./config/env.js";
 import connectDB from "./config/database.js";
 import logger from "./config/logger.js";
+import { runExpiredSessionCatchUp } from "./modules/operations/services/midnightAutoClose.service.js";
+import {
+  startMidnightAutoCloseJobs,
+  stopMidnightAutoCloseJobs,
+} from "./jobs/businessDayAutoClose.job.js";
 
 const PORT = env.PORT || 5000;
 
@@ -12,6 +17,14 @@ let server;
 const startServer = async () => {
   try {
     await connectDB();
+
+    try {
+      await runExpiredSessionCatchUp();
+    } catch (catchUpErr) {
+      logger.error(`❌ Expired session catch-up warning: ${catchUpErr.message}`);
+    }
+
+    startMidnightAutoCloseJobs();
 
     server = app.listen(PORT, "0.0.0.0", () => {
       logger.info(`🚀 Server running on http://localhost:${PORT}`);
@@ -29,6 +42,7 @@ startServer();
 
 const gracefulShutdown = (signal) => {
   logger.info(`${signal} received. Closing server...`);
+  stopMidnightAutoCloseJobs();
 
   if (server) {
     server.close(() => {

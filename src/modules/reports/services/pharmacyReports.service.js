@@ -15,36 +15,12 @@ import BankTransaction from "../../finance/treasury/bank-management/bank-transac
 import { Shift } from "../../operations/shifts/shift.model.js";
 import { BusinessDay } from "../../operations/business-days/businessDay.model.js";
 import AccountBalance from "../../finance/account-balances/models/accountBalance.model.js";
+import { getISTRange } from "../../../utils/istDate.js";
 
 /**
- * Normalizes start and end dates to UTC boundaries
+ * Normalizes start and end dates to IST (Asia/Kolkata, UTC+05:30) boundaries
  */
-const getDateRange = (startDate, endDate) => {
-  let start;
-  let end;
-
-  if (startDate) {
-    start = new Date(startDate);
-    if (String(startDate).length <= 10) {
-      start.setHours(0, 0, 0, 0);
-    }
-  } else {
-    start = new Date();
-    start.setHours(0, 0, 0, 0);
-  }
-
-  if (endDate) {
-    end = new Date(endDate);
-    if (String(endDate).length <= 10) {
-      end.setHours(23, 59, 59, 999);
-    }
-  } else {
-    end = new Date(start);
-    end.setHours(23, 59, 59, 999);
-  }
-
-  return { start, end };
-};
+const getDateRange = (startDate, endDate) => getISTRange(startDate, endDate);
 
 export const pharmacyReportsService = {
   // ─────────────────────────────────────────────────────────────
@@ -2596,9 +2572,9 @@ export const pharmacyReportsService = {
     branchId,
     date,
   }) {
-    const targetDate = date ? new Date(date) : new Date();
-    const startOfDay = new Date(targetDate.setHours(0, 0, 0, 0));
-    const endOfDay = new Date(targetDate.setHours(23, 59, 59, 999));
+    const { getISTDayBounds, getISTDateString } = await import("../../../utils/istDate.js");
+    const istDateStr = date ? getISTDateString(date) : getISTDateString(new Date());
+    const { startOfDay, endOfDay } = getISTDayBounds(istDateStr);
 
     const invoiceMatch = {
       workspaceId: new mongoose.Types.ObjectId(workspaceId),
@@ -2608,29 +2584,47 @@ export const pharmacyReportsService = {
       status: { $ne: "Cancelled" },
     };
 
+    const shiftMatch = {
+      workspaceId: new mongoose.Types.ObjectId(workspaceId),
+      companyId: new mongoose.Types.ObjectId(companyId),
+      status: { $ne: "cancelled" },
+      $or: [
+        { istDate: istDateStr },
+        { date: { $gte: startOfDay, $lte: endOfDay } },
+      ],
+    };
+
     if (branchId && mongoose.Types.ObjectId.isValid(branchId)) {
-      invoiceMatch.branchId = new mongoose.Types.ObjectId(branchId);
+      const branchObjId = new mongoose.Types.ObjectId(branchId);
+      invoiceMatch.branchId = branchObjId;
+      shiftMatch.branchId = branchObjId;
     }
 
     const [invoices, shifts] = await Promise.all([
       SalesInvoice.find(invoiceMatch).lean(),
-      Shift.find({
-        workspaceId: new mongoose.Types.ObjectId(workspaceId),
-        ...(branchId ? { branchId: new mongoose.Types.ObjectId(branchId) } : {}),
-        createdAt: { $gte: startOfDay, $lte: endOfDay },
-      }).lean(),
+      Shift.find(shiftMatch)
+        .populate("openedBy", "name email")
+        .populate("closedBy", "name email")
+        .lean(),
     ]);
 
     let totalCashSales = 0;
-    let cashInvoiceCount = 0;
 
     for (const inv of invoices) {
-      if (inv.paymentMethod === "Cash") {
-        totalCashSales += Number(inv.grandTotal || 0);
-        cashInvoiceCount++;
-      } else if (inv.paymentMethod === "Split" && Array.isArray(inv.payments)) {
+      const methodUpper = String(inv.paymentMethod || "").toUpperCase();
+      if (methodUpper === "CASH") {
+        const netCollected =
+          Number(inv.cashTendered || 0) - Number(inv.changeDue || 0) > 0
+            ? Number(inv.cashTendered) - Number(inv.changeDue)
+            : Number(inv.grandTotal || 0);
+        totalCashSales += netCollected;
+      } else if (
+        (methodUpper === "SPLIT" || (Array.isArray(inv.payments) && inv.payments.length > 1)) &&
+        Array.isArray(inv.payments)
+      ) {
         for (const p of inv.payments) {
-          if (p.method === "Cash" || p.method === "cash") {
+          const pt = String(p.paymentType || p.mode || p.method || "").toUpperCase();
+          if (pt.includes("CASH")) {
             totalCashSales += Number(p.amount || 0);
           }
         }
@@ -2640,36 +2634,55 @@ export const pharmacyReportsService = {
     let openingFloatTotal = 0;
     let expectedCashTotal = 0;
     let countedCashTotal = 0;
+    let varianceTotal = 0;
+    let cashExpensesTotal = 0;
+    let cashPurchasesTotal = 0;
 
-    shifts.forEach((s) => {
-      openingFloatTotal += Number(s.openingFloat || 0);
-      expectedCashTotal += Number(s.expectedCash || s.cashSalesTotal || 0);
-      countedCashTotal += Number(s.actualCash || s.countedCash || 0);
+    const rows = shifts.map((s, idx) => {
+      const opening = Number(s.openingFloatAmount || 0);
+      const expected = Number(s.expectedClosingCashAmount || 0);
+      const counted = Number(s.actualClosingCashAmount || 0);
+      const variance = Math.round((counted - expected) * 100) / 100;
+      const expenses = Number(s.cashExpenseTotal || 0);
+      const purchases = Number(s.cashPurchaseTotal || 0);
+
+      openingFloatTotal += opening;
+      expectedCashTotal += expected;
+      countedCashTotal += counted;
+      varianceTotal += variance;
+      cashExpensesTotal += expenses;
+      cashPurchasesTotal += purchases;
+
+      return {
+        _id: s._id,
+        shiftName: s.shiftName || `Shift #${idx + 1}`,
+        cashier: s.closedBy?.name || s.openedBy?.name || "Cashier On Duty",
+        openingFloat: opening,
+        cashSales: Number(s.cashSalesTotal || 0),
+        cashExpenses: expenses,
+        cashPurchases: purchases,
+        expectedCash: expected,
+        countedCash: counted,
+        variance,
+        status: s.status || "closed",
+      };
     });
-
-    const discrepancy = countedCashTotal - (openingFloatTotal + totalCashSales);
 
     return {
       summary: {
-        totalCashCollected: totalCashSales,
-        openingFloat: openingFloatTotal,
+        totalCashCollected: Math.round(totalCashSales * 100) / 100,
+        openingFloat: Math.round(openingFloatTotal * 100) / 100,
+        expectedCash: Math.round(expectedCashTotal * 100) / 100,
+        countedCash: Math.round(countedCashTotal * 100) / 100,
+        cashExpenses: Math.round(cashExpensesTotal * 100) / 100,
+        cashPurchases: Math.round(cashPurchasesTotal * 100) / 100,
         totalShifts: shifts.length,
-        cashVariance: discrepancy,
+        cashVariance: Math.round(varianceTotal * 100) / 100,
       },
-      rows: shifts.map((s, idx) => ({
-        _id: s._id,
-        shiftName: s.shiftName || `Shift #${idx + 1}`,
-        cashier: s.cashierName || "Cashier On Duty",
-        openingFloat: s.openingFloat || 0,
-        cashSales: s.cashSalesTotal || 0,
-        expectedCash: s.expectedCash || 0,
-        countedCash: s.actualCash || s.countedCash || 0,
-        variance: (s.actualCash || s.countedCash || 0) - (s.expectedCash || 0),
-        status: s.status || "CLOSED",
-      })),
-      total: shifts.length,
+      rows,
+      total: rows.length,
       page: 1,
-      limit: 50,
+      limit: rows.length || 50,
     };
   },
 };

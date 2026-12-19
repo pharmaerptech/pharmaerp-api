@@ -7,6 +7,7 @@ import {
   BRANCH_CASH_GROUP_NAME,
 } from "../constants/branchCash.constant.js";
 import findOrCreateSystemAccount from "../../../shared/findOrCreateSystemAccount.js";
+import { isShiftForTodayIST } from "../../../../../operations/shared/sessionDate.js";
 
 const resolveCounterCashClearingAccount = (workspaceId, companyId, userId, session = null) =>
   findOrCreateSystemAccount(
@@ -101,7 +102,7 @@ const getOpenShift = async (branchId, companyId, session) => {
     "../../../../../operations/shifts/shift.model.js"
   );
   return Shift.findOne({ branchId, companyId, status: "open" })
-    .select("_id businessDayId")
+    .select("_id businessDayId status istDate date")
     .session(session);
 };
 
@@ -345,7 +346,9 @@ const initializeBranchCashWithOpeningBalance = async (
     session.endSession();
     return getByBranchId(branchId, companyId);
   } catch (error) {
-    await session.abortTransaction();
+    if (typeof session.inTransaction === "function" ? session.inTransaction() : true) {
+      await session.abortTransaction();
+    }
     session.endSession();
     throw error;
   }
@@ -538,13 +541,16 @@ const freezeAtShiftClose = async (
   options = {},
 ) => {
   const { session } = options;
+  const { validateDenominationArray, toDenominationMap } = await import(
+    "../utils/denomination.util.js"
+  );
 
   if (frozenAmount <= 0 && frozenDenominations.length === 0) {
     if (allCountedDenominations !== null) {
-      const runningCarryForward = allCountedDenominations.map(d => ({
-        denomination: Number(d.denomination),
-        quantity: Number(d.count || d.quantity) || 0
-      })).filter(d => d.quantity > 0);
+      const { denominations: runningCarryForward } = validateDenominationArray(
+        allCountedDenominations,
+        { label: "counted denominations" }
+      );
 
       return await branchCashRepository.setRunningDenominations(
         branchId,
@@ -557,91 +563,77 @@ const freezeAtShiftClose = async (
     return null;
   }
 
+  if (frozenAmount > 0 && (!Array.isArray(frozenDenominations) || frozenDenominations.length === 0)) {
+    throw new ApiError(
+      400,
+      `Frozen denomination breakdown is required when freezing ₹${frozenAmount}.`
+    );
+  }
+
+  const { denominations: cleanFrozen } = validateDenominationArray(frozenDenominations, {
+    expectedAmount: frozenAmount,
+    requireNonEmpty: frozenAmount > 0,
+    label: "frozen denominations",
+  });
+
   const balance = await branchCashRepository.findBalanceByBranchId(
     branchId,
     companyId,
-    { session },
+    { session }
   );
+  if (!balance) {
+    throw new ApiError(404, "Branch cash balance not initialized");
+  }
 
-  // Derive current running total from denomination sums
-  const currentRunningTotal = (balance?.runningDenominations || []).reduce(
-    (s, d) => s + (Number(d.denomination) || 0) * (Number(d.quantity) || 0),
-    0,
-  );
+  if (allCountedDenominations !== null) {
+    const { map: countedMap } = validateDenominationArray(allCountedDenominations, {
+      label: "counted denominations",
+    });
+    const frozenMap = toDenominationMap(cleanFrozen);
 
-  if (currentRunningTotal < frozenAmount) {
-    throw new ApiError(
-      400,
-      `Cannot freeze ₹${frozenAmount}: only ₹${currentRunningTotal} in running cash (by denomination).`,
+    // Strictly ensure every frozen note exists inside the counted drawer (never mint cash!)
+    for (const [denom, frozenQty] of frozenMap.entries()) {
+      const countedQty = countedMap.get(denom) || 0;
+      if (frozenQty > countedQty) {
+        throw new ApiError(
+          400,
+          `Cannot freeze ${frozenQty}× ₹${denom}: only ${countedQty} counted in drawer.`
+        );
+      }
+    }
+
+    const runningCarryForward = [];
+    for (const [denom, countedQty] of countedMap.entries()) {
+      const carryQty = countedQty - (frozenMap.get(denom) || 0);
+      if (carryQty > 0) {
+        runningCarryForward.push({ denomination: denom, quantity: carryQty });
+      }
+    }
+
+    await branchCashRepository.setRunningDenominations(
+      branchId,
+      companyId,
+      runningCarryForward,
+      userId,
+      { session }
+    );
+
+    return await branchCashRepository.addFrozenDenominations(
+      branchId,
+      companyId,
+      cleanFrozen,
+      userId,
+      { session }
     );
   }
 
-  if (frozenDenominations.length > 0) {
-    // Validate frozen denom sum matches frozenAmount
-    const frozenDenomSum = frozenDenominations.reduce(
-      (s, d) => s + (Number(d.denomination) || 0) * (Number(d.quantity) || 0),
-      0,
-    );
-    if (Math.abs(frozenDenomSum - frozenAmount) > 0.01) {
-      throw new ApiError(
-        400,
-        `Frozen denomination sum (₹${frozenDenomSum}) does not match frozen amount (₹${frozenAmount}).`,
-      );
-    }
-
-    if (allCountedDenominations !== null) {
-      // Build running carry-forward = allCounted - frozen
-      const countedMap = new Map();
-      for (const d of allCountedDenominations) {
-        countedMap.set(Number(d.denomination), Number(d.count || d.quantity) || 0);
-      }
-      const frozenMap = new Map();
-      for (const d of frozenDenominations) {
-        frozenMap.set(Number(d.denomination), Number(d.quantity) || 0);
-      }
-
-      const runningCarryForward = [];
-      for (const [denom, countedQty] of countedMap.entries()) {
-        const frozenQty = frozenMap.get(denom) || 0;
-        const carryQty = Math.max(0, countedQty - frozenQty);
-        if (carryQty > 0) {
-          runningCarryForward.push({ denomination: denom, quantity: carryQty });
-        }
-      }
-
-      // Replace running denominations with carry-forward
-      await branchCashRepository.setRunningDenominations(
-        branchId,
-        companyId,
-        runningCarryForward,
-        userId,
-        { session },
-      );
-
-      // Add frozen denominations to frozen partition
-      const updated = await branchCashRepository.addFrozenDenominations(
-        branchId,
-        companyId,
-        frozenDenominations,
-        userId,
-        { session },
-      );
-
-      return updated;
-    } else {
-      // Fallback: just move denoms running→frozen (old behaviour)
-      const updated = await branchCashRepository.moveDenominationsRunningToFrozen(
-        branchId,
-        companyId,
-        frozenDenominations,
-        userId,
-        { session },
-      );
-      return updated;
-    }
-  }
-
-  return null;
+  return await branchCashRepository.moveDenominationsRunningToFrozen(
+    branchId,
+    companyId,
+    cleanFrozen,
+    userId,
+    { session }
+  );
 };
 
 // Push a frozenLedger entry after freeze operations
@@ -693,13 +685,21 @@ const manualDeposit = async (workspaceId, companyId, userId, payload) => {
   session.startTransaction();
 
   try {
-    // Validate open shift
+    // Validate open shift for today IST
     const openShift = await getOpenShift(branchId, companyId, session);
     if (!openShift) {
       throw new ApiError(
         400,
         "Cannot deposit cash: no open shift for this branch. Open a shift first.",
       );
+    }
+    if (!isShiftForTodayIST(openShift)) {
+      const err = new ApiError(
+        409,
+        "Cannot deposit cash: current shift expired at 12:00 AM IST and is on hold until closed.",
+      );
+      err.code = "SHIFT_EXPIRED_MIDNIGHT";
+      throw err;
     }
 
     const processedDenoms = denominations.map((d) => ({
@@ -880,12 +880,21 @@ const manualWithdraw = async (workspaceId, companyId, userId, payload) => {
         "Cannot withdraw cash: no open shift for this branch. Open a shift first.",
       );
     }
+    if (!isShiftForTodayIST(openShift)) {
+      const err = new ApiError(
+        409,
+        "Cannot withdraw cash: current shift expired at 12:00 AM IST and is on hold until closed.",
+      );
+      err.code = "SHIFT_EXPIRED_MIDNIGHT";
+      throw err;
+    }
 
-    const processedDenoms = denominations.map((d) => ({
-      denomination: Number(d.denomination),
-      quantity: Number(d.quantity) || 0,
-      subtotal: Number(d.denomination) * (Number(d.quantity) || 0),
-    }));
+    const { validateDenominationArray } = await import("../utils/denomination.util.js");
+    const { denominations: processedDenoms } = validateDenominationArray(denominations, {
+      expectedAmount: amount,
+      requireNonEmpty: true,
+      label: "withdrawal denominations",
+    });
 
     // Deduct from frozen (includes denomination sufficiency check)
     await deductFromFrozen(
@@ -912,7 +921,7 @@ const manualWithdraw = async (workspaceId, companyId, userId, payload) => {
       { session },
     );
 
-    // Mandatory shift logging (shift is guaranteed open at this point)
+    // Mandatory shift logging (always frozen — manualWithdraw operates on frozen reserve only!)
     const { Shift } = await import("../../../../../operations/shifts/shift.model.js");
     await Shift.updateOne(
       { _id: openShift._id },
@@ -924,7 +933,7 @@ const manualWithdraw = async (workspaceId, companyId, userId, payload) => {
             narration: narration || "Manual cash withdrawal",
             date: new Date(),
             createdBy: userId,
-            source: payload.source || "frozen",
+            source: "frozen",
           },
         },
       },
@@ -1079,20 +1088,19 @@ const withdrawCash = async (workspaceId, companyId, userId, payload) => {
   session.startTransaction();
 
   try {
-    const processedDenoms = denominations.map((d) => ({
-      denomination: Number(d.denomination),
-      quantity:     Number(d.quantity) || 0,
-      subtotal:     Number(d.denomination) * (Number(d.quantity) || 0),
-    }));
+    const { validateDenominationArray } = await import("../utils/denomination.util.js");
+    const { denominations: processedDenoms } = validateDenominationArray(denominations, {
+      expectedAmount: amount,
+      requireNonEmpty: true,
+      label: "withdrawal denominations",
+    });
 
-    const denomSum = processedDenoms.reduce((s, d) => s + d.subtotal, 0);
-    if (Math.abs(denomSum - amount) > 0.01) {
-      throw new ApiError(
-        400,
-        `Denomination sum (Rs.${denomSum}) does not match declared withdrawal amount (Rs.${amount}).`,
-      );
+    const branchCash = await branchCashRepository.findByBranchId(branchId, companyId, { session });
+    if (!branchCash) {
+      throw new ApiError(404, "Branch Cash not found or inactive for this branch.");
     }
 
+    let activeShift = null;
     if (source === "running") {
       const openShift = await getOpenShift(branchId, companyId, session);
       if (!openShift) {
@@ -1101,11 +1109,39 @@ const withdrawCash = async (workspaceId, companyId, userId, payload) => {
           "Cannot withdraw from running cash: no open shift for this branch. Open a shift first.",
         );
       }
+      if (!isShiftForTodayIST(openShift)) {
+        const err = new ApiError(
+          409,
+          "Cannot withdraw from running cash: current shift expired at 12:00 AM IST and is on hold until closed.",
+        );
+        err.code = "SHIFT_EXPIRED_MIDNIGHT";
+        throw err;
+      }
+      activeShift = openShift;
       await branchCashRepository.validateSufficientRunningDenominations(
         branchId, companyId, processedDenoms, { session },
       );
       await branchCashRepository.subtractRunningDenominations(
         branchId, companyId, processedDenoms, userId, { session },
+      );
+
+      // Log running manual withdrawal strictly on the active today-IST shift
+      const { Shift } = await import("../../../../../operations/shifts/shift.model.js");
+      await Shift.updateOne(
+        { _id: activeShift._id },
+        {
+          $inc: { totalFundWithdrawals: amount },
+          $push: {
+            manualWithdrawals: {
+              amount,
+              narration: narration || "Manual cash withdrawal",
+              date: new Date(),
+              createdBy: userId,
+              source: "running",
+            },
+          },
+        },
+        { session }
       );
     } else {
       await branchCashRepository.validateSufficientFrozenDenominations(
@@ -1114,35 +1150,21 @@ const withdrawCash = async (workspaceId, companyId, userId, payload) => {
       await branchCashRepository.subtractFrozenDenominations(
         branchId, companyId, processedDenoms, userId, { session },
       );
-    }
-
-    // Log the withdrawal on the open shift (if any)
-    let activeShift = null;
-    try {
-      activeShift = await getOpenShift(branchId, companyId, session);
-    } catch {
-      activeShift = null;
-    }
-    if (activeShift) {
-      const { Shift } = await import("../../../../../operations/shifts/shift.model.js");
-      await Shift.updateOne(
-        { _id: activeShift._id },
-        { 
-          $inc: { totalFundWithdrawals: amount },
-          $push: { 
-            manualWithdrawals: {
-              amount,
-              narration: narration || "Manual cash withdrawal",
-              createdBy: userId,
-              source: source // "running" or "frozen"
-            }
-          }
+      // Record frozen vault audit trail entry
+      await branchCashRepository.pushFrozenLedgerEntry(
+        branchId,
+        companyId,
+        {
+          action: "withdrawal",
+          amount,
+          note: narration || "Cash withdrawal from frozen reserve",
+          shiftId: null,
+          userId,
+          date: new Date(),
         },
         { session }
       );
     }
-
-    const branchCash = await branchCashRepository.findByBranchId(branchId, companyId, { session });
 
     if (branchCash?.ledgerAccountId || source === "running") {
       const { default: journalVoucherRepository } = await import(
@@ -1205,37 +1227,39 @@ const withdrawCash = async (workspaceId, companyId, userId, payload) => {
           voucher._id, companyId, workspaceId, userId, { session },
         );
 
-        if (source === "running" && counterCashAccount?._id) {
-          const { default: CashTransaction } = await import("../../cash-transactions/models/cashTransaction.model.js");
-          const { default: cashTransactionRepository } = await import("../../cash-transactions/repositories/cashTransaction.repository.js");
-          const { CASH_TRANSACTION_TYPE, CASH_TRANSACTION_DIRECTION, CASH_TRANSACTION_STATUS, CASH_SETTLEMENT_STATUS } = await import("../../cash-transactions/constants/cashTransaction.constant.js");
+        const { default: CashTransaction } = await import("../../cash-transactions/models/cashTransaction.model.js");
+        const { default: sequenceCounterService } = await import("../../../../shared/sequenceCounter.service.js");
+        const { CASH_TRANSACTION_TYPE, CASH_TRANSACTION_DIRECTION, CASH_TRANSACTION_STATUS, CASH_SETTLEMENT_STATUS, CASH_SOURCE_TYPE } = await import("../../cash-transactions/constants/cashTransaction.constant.js");
 
-          const txNo = await cashTransactionRepository.getNextTransactionNumber(companyId, workspaceId, { session });
-          await CashTransaction.create([{
-            workspaceId,
-            companyId,
-            branchId,
-            transactionNumber: txNo,
-            transactionDate: new Date(),
-            cashPartition: "running",
-            transactionType: CASH_TRANSACTION_TYPE.CASH_OUT,
-            direction: CASH_TRANSACTION_DIRECTION.DEBIT,
-            amount,
-            referenceNumber: voucherNumber,
-            narration: narration || defaultNarration,
-            counterpartyAccountId: cashPaymentsAccount._id,
-            cashLedgerAccountId: counterCashAccount._id,
-            settlementStatus: CASH_SETTLEMENT_STATUS.PENDING_DAY_CLOSE,
-            shiftId: activeShift?._id || null,
-            businessDayId: activeShift?.businessDayId || null,
-            denominations: processedDenoms,
-            journalVoucherId: voucher._id,
-            status: CASH_TRANSACTION_STATUS.POSTED,
-            postedAt: new Date(),
-            postedBy: userId,
-            createdBy: userId,
-          }], { session });
-        }
+        const txNo = await sequenceCounterService.generateFormattedNumber(companyId, "CT", "CT", { session });
+        await CashTransaction.create([{
+          workspaceId,
+          companyId,
+          branchId,
+          transactionNumber: txNo,
+          transactionDate: new Date(),
+          cashPartition: source,
+          sourceType: CASH_SOURCE_TYPE.MANUAL_WITHDRAWAL,
+          sourceId: activeShift?._id || null,
+          transactionType: CASH_TRANSACTION_TYPE.CASH_OUT,
+          direction: CASH_TRANSACTION_DIRECTION.DEBIT,
+          amount,
+          referenceNumber: voucherNumber,
+          narration: narration || defaultNarration,
+          counterpartyAccountId: cashPaymentsAccount._id,
+          cashLedgerAccountId: creditCashAccountId,
+          settlementStatus: source === "running" && counterCashAccount?._id
+            ? CASH_SETTLEMENT_STATUS.PENDING_DAY_CLOSE
+            : CASH_SETTLEMENT_STATUS.DIRECT,
+          shiftId: activeShift?._id || null,
+          businessDayId: activeShift?.businessDayId || null,
+          denominations: processedDenoms,
+          journalVoucherId: voucher._id,
+          status: CASH_TRANSACTION_STATUS.POSTED,
+          postedAt: new Date(),
+          postedBy: userId,
+          createdBy: userId,
+        }], { session });
       }
     }
 
@@ -1243,7 +1267,9 @@ const withdrawCash = async (workspaceId, companyId, userId, payload) => {
     session.endSession();
     return getByBranchId(branchId, companyId);
   } catch (error) {
-    await session.abortTransaction();
+    if (typeof session.inTransaction === "function" ? session.inTransaction() : true) {
+      await session.abortTransaction();
+    }
     session.endSession();
     throw error;
   }
@@ -1266,7 +1292,12 @@ const postShiftAdjustment = async (
   if (differenceAmount === null || differenceAmount === undefined) return;
 
   const isShortage = differenceAmount < 0;
-  const absAmount = Math.abs(differenceAmount);
+  const absAmount = Math.round(Math.abs(Number(differenceAmount) || 0) * 100) / 100;
+
+  // Skip ₹0 denomination-only swaps (no financial variance, no phantom CashTransaction)
+  if (absAmount <= 0.005) {
+    return null;
+  }
   
   const branchCash = await branchCashRepository.findByBranchId(branchId, companyId, { session });
   if (!branchCash?.ledgerAccountId) return;
@@ -1349,17 +1380,22 @@ const postShiftAdjustment = async (
     voucherId = voucher._id;
   }
   
-  // Also create a CashTransaction record marked PENDING_DAY_CLOSE
+  // Also create a CashTransaction record marked PENDING_DAY_CLOSE (atomic sequence, source attribution)
   const { default: CashTransaction } = await import("../../cash-transactions/models/cashTransaction.model.js");
-  const { CASH_TRANSACTION_TYPE, CASH_TRANSACTION_DIRECTION, CASH_TRANSACTION_STATUS, CASH_SETTLEMENT_STATUS } = await import("../../cash-transactions/constants/cashTransaction.constant.js");
+  const { default: sequenceCounterService } = await import("../../../../shared/sequenceCounter.service.js");
+  const { CASH_TRANSACTION_TYPE, CASH_TRANSACTION_DIRECTION, CASH_TRANSACTION_STATUS, CASH_SETTLEMENT_STATUS, CASH_SOURCE_TYPE } = await import("../../cash-transactions/constants/cashTransaction.constant.js");
+
+  const adjTxNo = await sequenceCounterService.generateFormattedNumber(companyId, "ADJ", "ADJ", { session });
 
   await CashTransaction.create([{
     workspaceId,
     companyId,
     branchId,
-    transactionNumber: `ADJ-${Date.now()}`,
+    transactionNumber: adjTxNo,
     transactionDate: new Date(),
     cashPartition: "running",
+    sourceType: CASH_SOURCE_TYPE.SHIFT_ADJUSTMENT,
+    sourceId: shiftId || null,
     transactionType: CASH_TRANSACTION_TYPE.ADJUSTMENT,
     direction: isShortage ? CASH_TRANSACTION_DIRECTION.DEBIT : CASH_TRANSACTION_DIRECTION.CREDIT,
     amount: absAmount,
@@ -1367,7 +1403,9 @@ const postShiftAdjustment = async (
     narration,
     counterpartyAccountId: cashAdjustmentAccountId,
     cashLedgerAccountId: cashClearingId,
-    settlementStatus: CASH_SETTLEMENT_STATUS.PENDING_DAY_CLOSE,
+    settlementStatus: counterCashAccount?._id
+      ? CASH_SETTLEMENT_STATUS.PENDING_DAY_CLOSE
+      : CASH_SETTLEMENT_STATUS.DIRECT,
     shiftId: shiftId || null,
     businessDayId: shiftBusinessDayId,
     status: CASH_TRANSACTION_STATUS.POSTED,

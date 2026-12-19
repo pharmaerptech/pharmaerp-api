@@ -2,6 +2,23 @@ import mongoose from "mongoose";
 import CashTransaction from "../models/cashTransaction.model.js";
 import SalesInvoice from "../../../../../sales/invoices/models/invoice.model.js";
 import User from "../../../../../core/users/models/user.model.js";
+import { getISTDayBounds, getISTParts } from "../../../../../../utils/istDate.js";
+import sequenceCounterService from "../../../../shared/sequenceCounter.service.js";
+
+const escapeRegex = (s) => String(s || "").trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const buildISTTxDateFilter = (startDate, endDate) => {
+  const filter = {};
+  if (startDate) {
+    const raw = String(startDate);
+    filter.$gte = raw.includes("T") ? new Date(raw) : getISTDayBounds(raw).startOfDay;
+  }
+  if (endDate) {
+    const raw = String(endDate);
+    filter.$lte = raw.includes("T") ? new Date(raw) : getISTDayBounds(raw).endOfDay;
+  }
+  return filter;
+};
 
 const POPULATE_FIELDS = [
   { path: "counterpartyAccountId", select: "accountName accountCode accountNature accountCategory" },
@@ -138,15 +155,15 @@ const getCashTransactions = async (
   if (filters.transactionType && filters.transactionType !== "all") query.transactionType = filters.transactionType;
   if (filters.direction && filters.direction !== "all") query.direction = filters.direction;
   if (filters.status && filters.status !== "all") query.status = filters.status;
+  if (filters.sourceType && filters.sourceType !== "all") query.sourceType = filters.sourceType;
+  if (filters.sourceId && mongoose.Types.ObjectId.isValid(filters.sourceId)) query.sourceId = filters.sourceId;
 
   if (filters.startDate || filters.endDate) {
-    query.transactionDate = {};
-    if (filters.startDate) query.transactionDate.$gte = new Date(filters.startDate);
-    if (filters.endDate) query.transactionDate.$lte = new Date(filters.endDate);
+    query.transactionDate = buildISTTxDateFilter(filters.startDate, filters.endDate);
   }
 
   if (filters.search) {
-    const searchRegex = new RegExp(filters.search.trim(), "i");
+    const searchRegex = new RegExp(escapeRegex(filters.search), "i");
     query.$or = [
       { transactionNumber: searchRegex },
       { referenceNumber: searchRegex },
@@ -180,16 +197,21 @@ const getCashTransactions = async (
   if (filters.cashPartition && filters.cashPartition !== "all") aggQuery.cashPartition = filters.cashPartition;
   if (filters.transactionType && filters.transactionType !== "all") aggQuery.transactionType = filters.transactionType;
   if (filters.direction && filters.direction !== "all") aggQuery.direction = filters.direction;
-  if (filters.status && filters.status !== "all") aggQuery.status = filters.status;
+  if (filters.sourceType && filters.sourceType !== "all") aggQuery.sourceType = filters.sourceType;
+  if (filters.sourceId && mongoose.Types.ObjectId.isValid(filters.sourceId)) aggQuery.sourceId = new mongoose.Types.ObjectId(filters.sourceId);
+  if (filters.status && filters.status !== "all") {
+    aggQuery.status = filters.status;
+  } else {
+    // Exclude CANCELLED from inward/outward cash summaries by default
+    aggQuery.status = { $ne: "CANCELLED" };
+  }
 
   if (filters.startDate || filters.endDate) {
-    aggQuery.transactionDate = {};
-    if (filters.startDate) aggQuery.transactionDate.$gte = new Date(filters.startDate);
-    if (filters.endDate) aggQuery.transactionDate.$lte = new Date(filters.endDate);
+    aggQuery.transactionDate = buildISTTxDateFilter(filters.startDate, filters.endDate);
   }
 
   if (filters.search) {
-    const searchRegex = new RegExp(filters.search.trim(), "i");
+    const searchRegex = new RegExp(escapeRegex(filters.search), "i");
     aggQuery.$or = [
       { transactionNumber: searchRegex },
       { referenceNumber: searchRegex },
@@ -338,26 +360,12 @@ const getCashTransactions = async (
 };
 
 const getNextTransactionNumber = async (companyId, workspaceId, options = {}) => {
-  const year = new Date().getFullYear();
-  const prefix = `CT-${year}-`;
-
-  const last = await CashTransaction.findOne({
-    companyId,
-    workspaceId,
-    transactionNumber: { $regex: `^${prefix}` },
-  })
-    .sort({ transactionNumber: -1 })
-    .select("transactionNumber")
-    .session(options.session || null);
-
-  let seq = 1;
-  if (last) {
-    const parts = last.transactionNumber.split("-");
-    const lastSeq = parseInt(parts[parts.length - 1]);
-    if (!isNaN(lastSeq)) seq = lastSeq + 1;
-  }
-
-  return `${prefix}${String(seq).padStart(5, "0")}`;
+  const year = getISTParts(new Date()).year;
+  return sequenceCounterService.generateFormattedNumber(companyId, "CT", "CT", {
+    year,
+    padLength: 5,
+    session: options.session || null,
+  });
 };
 
 export default {

@@ -6,6 +6,7 @@ import "../../../operations/shifts/shift.model.js";
 import "../../../finance/treasury/payment-qr/models/paymentQr.model.js";
 import "../../../finance/treasury/bank-management/bank-accounts/models/bankAccount.model.js";
 import "../../../platform/global-catalog/bank-master/models/bankMaster.model.js";
+import { getISTRange } from "../../../../utils/istDate.js";
 
 const createInvoice = async (invoiceData, options = {}) => {
   const invoice = new SalesInvoice(invoiceData);
@@ -272,13 +273,12 @@ const getAllInvoices = async (companyId, workspaceId, filters = {}, pagination =
   }
 
   if (filters.startDate || filters.endDate) {
+    const { start, end } = getISTRange(filters.startDate, filters.endDate);
     query.date = {};
     if (filters.startDate) {
-      query.date.$gte = new Date(filters.startDate);
+      query.date.$gte = start;
     }
     if (filters.endDate) {
-      const end = new Date(filters.endDate);
-      end.setHours(23, 59, 59, 999);
       query.date.$lte = end;
     }
   }

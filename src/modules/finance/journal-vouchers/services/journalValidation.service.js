@@ -4,79 +4,95 @@ import financialPeriodRepository from "../../financial-periods/repositories/fina
 import { calculateJournalTotals } from "../helpers/calculateJournalTotals.js";
 import { validateDebitCreditBalance } from "../helpers/validateDebitCreditBalance.js";
 
-const validateJournalLines = async (companyId, workspaceId, lines = [], voucherDate = new Date(), options = {}) => {
-  // Verify that the voucherDate falls within an active, open financial period
-  const period = await financialPeriodRepository.findPeriodByDate(
+const extractAccountId = (raw) => {
+  const id = raw && typeof raw === "object" && raw._id ? raw._id : raw;
+  return id ? id.toString() : "";
+};
+
+const validateJournalLines = async (
+  companyId,
+  workspaceId,
+  lines = [],
+  voucherDate = new Date(),
+  options = {}
+) => {
+  // Enforce OPEN YEAR period and no overlapping CLOSED/LOCKED MONTH/QUARTER/ADJUSTMENT period
+  await financialPeriodRepository.assertPeriodOpen(
     companyId,
     workspaceId,
     voucherDate,
-    "YEAR"
+    options
   );
-
-  if (!period) {
-    throw new ApiError(
-      400,
-      `Voucher date (${new Date(voucherDate).toISOString().split("T")[0]}) does not fall within any configured Financial Period`
-    );
-  }
-
-  if (period.status !== "OPEN") {
-    throw new ApiError(
-      400,
-      `Cannot write transactions to Financial Period (${period.periodCode}) because it is ${period.status}`
-    );
-  }
 
   if (!Array.isArray(lines) || lines.length < 2) {
     throw new ApiError(400, "A journal voucher must have at least 2 lines");
   }
 
-  const { totalDebit, totalCredit } = calculateJournalTotals(lines);
-  validateDebitCreditBalance(totalDebit, totalCredit);
-
   let hasDebit = false;
   let hasCredit = false;
 
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const debit = Number(line.debit) || 0;
-    const credit = Number(line.credit) || 0;
+    const line = lines[i] || {};
+    const debitRaw = line.debit === undefined || line.debit === null || line.debit === "" ? 0 : Number(line.debit);
+    const creditRaw = line.credit === undefined || line.credit === null || line.credit === "" ? 0 : Number(line.credit);
 
-    if (debit < 0 || credit < 0) {
+    if (!Number.isFinite(debitRaw) || !Number.isFinite(creditRaw)) {
+      throw new ApiError(
+        400,
+        `Line ${i + 1}: Debit and credit amounts must be finite numbers`
+      );
+    }
+
+    if (debitRaw < 0 || creditRaw < 0) {
       throw new ApiError(
         400,
         `Line ${i + 1}: Debit and credit amounts cannot be negative`
       );
     }
 
-    if (debit > 0 && credit > 0) {
+    if (debitRaw > 0 && creditRaw > 0) {
       throw new ApiError(
         400,
         `Line ${i + 1}: A line cannot have both debit and credit amounts`
       );
     }
 
-    if (debit === 0 && credit === 0) {
+    if (debitRaw === 0 && creditRaw === 0) {
       throw new ApiError(
         400,
         `Line ${i + 1}: A line must have either a debit or credit amount`
       );
     }
 
-    if (debit > 0) hasDebit = true;
-    if (credit > 0) hasCredit = true;
+    const accountIdStr = extractAccountId(line.accountId);
+    if (!accountIdStr) {
+      throw new ApiError(400, `Line ${i + 1}: Account ID is required`);
+    }
+
+    if (debitRaw > 0) hasDebit = true;
+    if (creditRaw > 0) hasCredit = true;
   }
 
-  const accountIds = lines.map(l => l.accountId);
-  const accounts = await accountRepository.getAccountsByIds(accountIds, companyId, workspaceId, options);
+  const { totalDebit, totalCredit } = calculateJournalTotals(lines);
+  validateDebitCreditBalance(totalDebit, totalCredit);
+
+  const accountIds = [...new Set(lines.map((l) => extractAccountId(l.accountId)))];
+  const accounts = await accountRepository.getAccountsByIds(
+    accountIds,
+    companyId,
+    workspaceId,
+    options
+  );
   const accountMap = {};
   if (accounts) {
-    accounts.forEach(a => { accountMap[a._id.toString()] = a; });
+    accounts.forEach((a) => {
+      accountMap[a._id.toString()] = a;
+    });
   }
 
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const account = accountMap[line.accountId.toString()];
+    const accountIdStr = extractAccountId(lines[i].accountId);
+    const account = accountMap[accountIdStr];
 
     if (!account) {
       throw new ApiError(
@@ -106,4 +122,3 @@ const validateJournalLines = async (companyId, workspaceId, lines = [], voucherD
 export default {
   validateJournalLines,
 };
-

@@ -4,6 +4,7 @@ import Branch from "../../../organization/branches/models/branch.model.js";
 import { getBranchInitials } from "../../../../utils/branchInitials.js";
 import financialPeriodRepository from "../../../finance/financial-periods/repositories/financialPeriod.repository.js";
 import { CREDIT_NOTE_STATUS } from "../constants/creditNote.constant.js";
+import { getISTFinancialYearCode, getISTParts } from "../../../../utils/istDate.js";
 
 /**
  * Generate sequential Credit Note number (e.g., CN-MB-2627-0001)
@@ -30,15 +31,8 @@ const getNextCreditNoteNumber = async (companyId, workspaceId, branchId = null, 
   const branchInitials = getBranchInitials(targetBranch);
   const cnDateObj = date ? new Date(date) : new Date();
 
-  // Resolve FY string (e.g., 2627 for April 2026 - March 2027)
-  let fyString = "";
-  const month = cnDateObj.getMonth();
-  const year = cnDateObj.getFullYear();
-  if (month >= 3) {
-    fyString = `${year.toString().slice(-2)}${(year + 1).toString().slice(-2)}`;
-  } else {
-    fyString = `${(year - 1).toString().slice(-2)}${year.toString().slice(-2)}`;
-  }
+  // Resolve FY string strictly in IST (e.g., 2627 for April 2026 - March 2027)
+  let fyString = getISTFinancialYearCode(cnDateObj);
 
   try {
     const periods = await financialPeriodRepository.getPeriods(
@@ -49,8 +43,8 @@ const getNextCreditNoteNumber = async (companyId, workspaceId, branchId = null, 
     );
     const period = periods?.periods?.[0];
     if (period && period.startDate && period.endDate) {
-      const startYear = new Date(period.startDate).getFullYear();
-      const endYear = new Date(period.endDate).getFullYear();
+      const startYear = getISTParts(period.startDate).year;
+      const endYear = getISTParts(period.endDate).year;
       fyString = `${startYear.toString().slice(-2)}${endYear.toString().slice(-2)}`;
     }
   } catch (err) {

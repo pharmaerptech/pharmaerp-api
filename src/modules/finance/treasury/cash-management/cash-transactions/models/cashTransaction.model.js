@@ -4,7 +4,33 @@ import {
   CASH_TRANSACTION_DIRECTION,
   CASH_TRANSACTION_STATUS,
   CASH_SETTLEMENT_STATUS,
+  CASH_SOURCE_TYPE,
 } from "../constants/cashTransaction.constant.js";
+
+const denominationEntrySchema = new mongoose.Schema(
+  {
+    denomination: {
+      type: Number,
+      required: true,
+      min: 1,
+    },
+    quantity: {
+      type: Number,
+      required: true,
+      min: 0,
+      validate: {
+        validator: Number.isInteger,
+        message: "Denomination quantity must be an integer",
+      },
+    },
+    subtotal: {
+      type: Number,
+      required: true,
+      min: 0,
+    },
+  },
+  { _id: false }
+);
 
 const cashTransactionSchema = new mongoose.Schema(
   {
@@ -50,6 +76,19 @@ const cashTransactionSchema = new mongoose.Schema(
       index: true,
     },
 
+    // Authoritative owning module/document (single source of truth for Shift & Cancel guards)
+    sourceType: {
+      type: String,
+      enum: Object.values(CASH_SOURCE_TYPE),
+      default: CASH_SOURCE_TYPE.LEGACY_UNCLASSIFIED,
+      index: true,
+    },
+
+    sourceId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+      index: true,
+    },
 
     transactionType: {
       type: String,
@@ -102,7 +141,7 @@ const cashTransactionSchema = new mongoose.Schema(
     },
 
     denominations: {
-      type: Array,
+      type: [denominationEntrySchema],
       default: [],
     },
 
@@ -127,10 +166,12 @@ const cashTransactionSchema = new mongoose.Schema(
       index: true,
     },
 
+    // NO silent PENDING_DAY_CLOSE default!
+    // Must be explicitly set by caller (DIRECT for BCASH, PENDING_DAY_CLOSE for SYS-COUNTER-CASH).
     settlementStatus: {
       type: String,
       enum: Object.values(CASH_SETTLEMENT_STATUS),
-      default: CASH_SETTLEMENT_STATUS.PENDING_DAY_CLOSE,
+      required: [true, "Settlement status is required (DIRECT or PENDING_DAY_CLOSE)"],
       index: true,
     },
 
@@ -205,7 +246,7 @@ const cashTransactionSchema = new mongoose.Schema(
   },
   {
     timestamps: true,
-  },
+  }
 );
 
 cashTransactionSchema.methods.toSafeObject = function () {
@@ -220,7 +261,7 @@ cashTransactionSchema.methods.toSafeObject = function () {
 // Unique index: transactionNumber per company
 cashTransactionSchema.index(
   { companyId: 1, transactionNumber: 1 },
-  { unique: true },
+  { unique: true }
 );
 
 cashTransactionSchema.index({
@@ -230,6 +271,14 @@ cashTransactionSchema.index({
   cashPartition: 1,
   isDeleted: 1,
   transactionDate: -1,
+});
+
+cashTransactionSchema.index({
+  workspaceId: 1,
+  companyId: 1,
+  sourceType: 1,
+  sourceId: 1,
+  isDeleted: 1,
 });
 
 cashTransactionSchema.index({

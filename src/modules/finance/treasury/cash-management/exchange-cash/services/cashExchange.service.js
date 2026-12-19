@@ -79,9 +79,12 @@ const createCashExchange = async (workspaceId, companyId, userId, payload) => {
       throw new ApiError(400, "Branch Cash not found or inactive");
     }
 
-    // 5. SHIFT GATE: Cash exchange is an active cashier operation requiring an open shift
+    // 5. SHIFT GATE: Cash exchange is an active cashier operation requiring an open today-IST shift
     const { Shift } = await import(
       "../../../../../operations/shifts/shift.model.js"
+    );
+    const { isShiftForTodayIST } = await import(
+      "../../../../../operations/shared/sessionDate.js"
     );
     const candidateShift = await Shift.findOne({
       companyId,
@@ -89,8 +92,17 @@ const createCashExchange = async (workspaceId, companyId, userId, payload) => {
       branchId,
       status: { $in: ["open", "closing"] },
     })
-      .select("_id status")
+      .select("_id status istDate date")
       .session(session);
+
+    if (candidateShift && !isShiftForTodayIST(candidateShift)) {
+      const err = new ApiError(
+        409,
+        "Cannot exchange cash: current shift expired at 12:00 AM IST and is on hold until closed.",
+      );
+      err.code = "SHIFT_EXPIRED_MIDNIGHT";
+      throw err;
+    }
 
     if (!candidateShift || candidateShift.status !== "open") {
       if (candidateShift && candidateShift.status === "closing") {

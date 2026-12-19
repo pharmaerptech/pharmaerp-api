@@ -1579,7 +1579,7 @@ export const settleCustomerCredit = async (
             paymentMethod: "UPI",
             journalVoucherId: journalVoucher?._id || null,
             shiftId: resolvedShiftId || null,
-            paymentQrId: paymentQrId || null,
+            paymentQrId: targetQrId || paymentQrId || null,
             cashTendered: totalSettlementAmount,
             changeDue: 0,
             denominations: [],

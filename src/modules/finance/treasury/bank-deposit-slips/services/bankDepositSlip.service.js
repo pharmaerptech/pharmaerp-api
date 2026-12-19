@@ -45,12 +45,17 @@ const resolveBranchCash = async (branchId, companyId, session) => {
   return branchCash;
 };
 
+import { getTodayISTString, getISTParts } from "../../../../../utils/istDate.js";
+import { validateDenominationArray, toDenominationMap } from "../../cash-management/branch-cash/utils/denomination.util.js";
+
 /**
- * Resolve the active BankAccount document and return it.
+ * Resolve the active BankAccount document (strictly tenant-scoped!).
  */
-const resolveBankAccount = async (bankAccountId, session) => {
+const resolveBankAccount = async (bankAccountId, companyId, workspaceId, session) => {
   const bankAccount = await BankAccount.findOne({
     _id: bankAccountId,
+    companyId,
+    workspaceId,
     isDeleted: false,
     isActive: true,
   }).session(session);
@@ -94,13 +99,13 @@ export const resolveSlipVoucherDate = (rawDate) => {
   if (rawDate instanceof Date) return rawDate;
   const trimmed = String(rawDate).trim();
   if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-    const todayUtc = new Date().toISOString().slice(0, 10);
-    if (trimmed === todayUtc) {
+    const todayIst = getTodayISTString();
+    if (trimmed === todayIst) {
       return new Date();
     }
-    const now = new Date();
+    const { hour, minute, second } = getISTParts(new Date());
     const [y, m, d] = trimmed.split("-").map(Number);
-    return new Date(Date.UTC(y, m - 1, d, now.getUTCHours(), now.getUTCMinutes(), now.getUTCSeconds(), now.getUTCMilliseconds()));
+    return new Date(Date.UTC(y, m - 1, d, hour, minute, second) - 5.5 * 60 * 60 * 1000);
   }
   return new Date(rawDate);
 };
@@ -203,33 +208,21 @@ const createBankDepositSlip = async (
   session.startTransaction();
 
   try {
-    // ── 1. Resolve branch cash (frozen partition) and bank account ─────────
+    // ── 1. Resolve branch cash (frozen partition) and bank account (tenant-scoped!) ─
     const branchCash = await resolveBranchCash(branchId, companyId, session);
-    await resolveBankAccount(toBankAccountId, session);
+    await resolveBankAccount(toBankAccountId, companyId, workspaceId, session);
 
     // ── 2. PRE-FLIGHT: validate denomination sufficiency in FROZEN partition ─
-    const processedDenominations = (denominations || []).map((d) => ({
-      denomination: d.denomination,
-      quantity: d.quantity || 0,
-      subtotal: d.denomination * (d.quantity || 0),
-    }));
-
-    if (processedDenominations.length > 0) {
-      await branchCashRepository.validateSufficientFrozenDenominations(
-        branchId,
-        companyId,
-        processedDenominations,
-        { session },
-      );
-    } else {
-      // Scalar check: ensure enough frozen cash
-      if (branchCash.frozenCash < amount) {
-        throw new ApiError(
-          400,
-          `Insufficient frozen cash. Available: ₹${branchCash.frozenCash}, Requested: ₹${amount}`
-        );
-      }
-    }
+    const { denominations: processedDenominations } = validateDenominationArray(
+      denominations || [],
+      { expectedAmount: amount, requireNonEmpty: true, label: "deposit slip denominations" }
+    );
+    await branchCashRepository.validateSufficientFrozenDenominations(
+      branchId,
+      companyId,
+      processedDenominations,
+      { session },
+    );
 
     // ── 3. Get / auto-create Cash In Transit system account ────────────────
     const cashInTransitAccount = await getCashInTransitAccount(
@@ -246,13 +239,26 @@ const createBankDepositSlip = async (
       { session },
     );
 
-    // ── 5. Deduct from FROZEN cash partition ───────────────────────────────
+    // ── 5. Deduct from FROZEN cash partition & record frozenLedger audit entry ─
     await branchCashService.deductFromFrozen(
       branchId,
       companyId,
       userId,
       amount,
       processedDenominations,
+      { session },
+    );
+    await branchCashRepository.pushFrozenLedgerEntry(
+      branchId,
+      companyId,
+      {
+        action: "deposit_to_slip",
+        amount,
+        note: narration || `Sealed into deposit slip ${slipNumber}`,
+        shiftId: null,
+        userId,
+        date: new Date(),
+      },
       { session },
     );
 
@@ -294,15 +300,26 @@ const createBankDepositSlip = async (
         const { BusinessDay } = await import(
           "../../../../operations/business-days/businessDay.model.js"
         );
+        const { isBusinessDayForTodayIST } = await import(
+          "../../../../operations/shared/sessionDate.js"
+        );
         const activeBusinessDay = await BusinessDay.findOne({
           companyId,
           workspaceId,
           branchId,
           status: "open",
         })
-          .select("_id")
+          .select("_id status istDate businessDate")
           .session(session);
         if (activeBusinessDay) {
+          if (!isBusinessDayForTodayIST(activeBusinessDay)) {
+            const err = new ApiError(
+              409,
+              "Cannot create Bank Deposit Slip: open Business Day expired at 12:00 AM IST and is on hold until closed."
+            );
+            err.code = "BUSINESS_DAY_EXPIRED_MIDNIGHT";
+            throw err;
+          }
           resolvedBusinessDayId = activeBusinessDay._id;
         } else {
           throw new ApiError(
@@ -344,13 +361,15 @@ const createBankDepositSlip = async (
     );
 
     await session.commitTransaction();
-    session.endSession();
 
     return getBankDepositSlipById(slip._id, companyId, workspaceId);
   } catch (error) {
-    await session.abortTransaction();
-    session.endSession();
+    if (typeof session.inTransaction === "function" ? session.inTransaction() : true) {
+      await session.abortTransaction();
+    }
     throw error;
+  } finally {
+    session.endSession();
   }
 };
 
@@ -360,13 +379,7 @@ const createBankDepositSlip = async (
 
 /**
  * Confirms that the bank has physically received the deposited cash.
- * Posts Step-2 CONTRA journal: Cash In Transit A/c Cr | Bank A/c Dr
- *
- * @param {string} slipId
- * @param {string} companyId
- * @param {string} workspaceId
- * @param {string} userId
- * @param {object} payload  { bankReferenceNumber, depositConfirmedDate }
+ * Posts Step-2 CONTRA journal for REMAINING bag amount (after any partial withdrawals!).
  */
 const confirmDeposit = async (
   slipId,
@@ -394,8 +407,19 @@ const confirmDeposit = async (
       );
     }
 
-    // Resolve bank account ledger ID
-    const bankAccount = await resolveBankAccount(slip.toBankAccountId, session);
+    const totalWithdrawn = (slip.withdrawals || []).reduce(
+      (s, w) => s + (Number(w.amount) || 0), 0
+    );
+    const remainingAmount = Math.round((Number(slip.amount) - totalWithdrawn) * 100) / 100;
+    if (remainingAmount <= 0.005) {
+      throw new ApiError(
+        400,
+        "Cannot confirm deposit: entire slip balance has already been withdrawn."
+      );
+    }
+
+    // Resolve bank account ledger ID (tenant-scoped!)
+    const bankAccount = await resolveBankAccount(slip.toBankAccountId, companyId, workspaceId, session);
 
     // Get Cash In Transit system account
     const cashInTransitAccount = await getCashInTransitAccount(
@@ -410,7 +434,7 @@ const confirmDeposit = async (
       slip.narration ||
       `Bank Deposit Slip ${slip.slipNumber}: Cash In Transit → Bank (Cleared)`;
 
-    // Step-2 Journal: Cash In Transit A/c Cr → Bank A/c Dr
+    // Step-2 Journal: Cash In Transit A/c Cr → Bank A/c Dr (for remainingAmount!)
     const depositVoucher = await createAndPostContraVoucher(
       workspaceId,
       companyId,
@@ -421,14 +445,14 @@ const confirmDeposit = async (
       [
         {
           accountId: bankAccount.ledgerAccountId,
-          debit: slip.amount,
+          debit: remainingAmount,
           credit: 0,
           narration,
         },
         {
           accountId: cashInTransitAccount.ledgerAccountId || cashInTransitAccount._id,
           debit: 0,
-          credit: slip.amount,
+          credit: remainingAmount,
           narration,
         },
       ],
@@ -445,13 +469,15 @@ const confirmDeposit = async (
     await slip.save({ session });
 
     await session.commitTransaction();
-    session.endSession();
 
     return getBankDepositSlipById(slip._id, companyId, workspaceId);
   } catch (error) {
-    await session.abortTransaction();
-    session.endSession();
+    if (typeof session.inTransaction === "function" ? session.inTransaction() : true) {
+      await session.abortTransaction();
+    }
     throw error;
+  } finally {
+    session.endSession();
   }
 };
 
@@ -496,7 +522,7 @@ const cancelBankDepositSlip = async (
       throw new ApiError(400, "Bank Deposit Slip is already cancelled");
     }
 
-    // Cancel Step-2 journal first (if it was deposited)
+    // Cancel Step-2 journal first (if it was deposited) INSIDE the same transaction
     if (
       slip.status === BANK_DEPOSIT_SLIP_STATUS.DEPOSITED &&
       slip.depositJournalVoucherId
@@ -506,27 +532,54 @@ const cancelBankDepositSlip = async (
         companyId,
         workspaceId,
         userId,
+        { session, reason: payload?.reason || "Bank deposit slip cancelled" },
       );
     }
 
-    // Cancel Step-1 journal (both PREPARED and DEPOSITED have this)
-    if (slip.preparationJournalVoucherId) {
-      await journalCancellationService.cancelJournalVoucher(
-        slip.preparationJournalVoucherId,
-        companyId,
-        workspaceId,
-        userId,
-      );
-    }
-
-    // Return REMAINING denominations to the source cash account balance.
-    // remainingAmount = slip.amount - SUM(withdrawals[].amount)
-    // Partial withdrawals already exited the system via their own journal entries;
-    // only the remaining (unreturned) cash is returned to frozen.
     const totalWithdrawn = (slip.withdrawals || []).reduce(
       (s, w) => s + (Number(w.amount) || 0), 0,
     );
-    const remainingAmount = slip.amount - totalWithdrawn;
+    const remainingAmount = Math.round((Number(slip.amount) - totalWithdrawn) * 100) / 100;
+
+    if (totalWithdrawn <= 0.005) {
+      if (slip.preparationJournalVoucherId) {
+        await journalCancellationService.cancelJournalVoucher(
+          slip.preparationJournalVoucherId,
+          companyId,
+          workspaceId,
+          userId,
+          { session, reason: payload?.reason || "Bank deposit slip cancelled" },
+        );
+      }
+    } else if (remainingAmount > 0.005) {
+      const branchCash = await resolveBranchCash(slip.branchId, companyId, session);
+      const cashInTransitAccount = await getCashInTransitAccount(
+        workspaceId, companyId, userId, session,
+      );
+      await createAndPostContraVoucher(
+        workspaceId,
+        companyId,
+        userId,
+        new Date(),
+        `Cancel remaining balance of BDS ${slip.slipNumber}: ${payload?.reason || "Cancelled"}`,
+        slip.slipNumber,
+        [
+          {
+            accountId: branchCash.ledgerAccountId,
+            debit: remainingAmount,
+            credit: 0,
+            narration: `Return un-withdrawn cash from cancelled BDS ${slip.slipNumber}`,
+          },
+          {
+            accountId: cashInTransitAccount._id,
+            debit: 0,
+            credit: remainingAmount,
+            narration: `Clear remaining CIT from cancelled BDS ${slip.slipNumber}`,
+          },
+        ],
+        session,
+      );
+    }
 
     const originalDenoms = slip.denominations && slip.denominations.length > 0 ? slip.denominations : [];
     if (originalDenoms.length > 0 && remainingAmount > 0) {
@@ -573,13 +626,15 @@ const cancelBankDepositSlip = async (
     await slip.save({ session });
 
     await session.commitTransaction();
-    session.endSession();
 
     return getBankDepositSlipById(slip._id, companyId, workspaceId);
   } catch (error) {
-    await session.abortTransaction();
-    session.endSession();
+    if (typeof session.inTransaction === "function" ? session.inTransaction() : true) {
+      await session.abortTransaction();
+    }
     throw error;
+  } finally {
+    session.endSession();
   }
 };
 
@@ -653,33 +708,46 @@ const withdrawFromBankDepositSlip = async (workspaceId, companyId, userId, paylo
       );
     }
 
-    // Validate denomination sum
-    const processedDenoms = denominations.map((d) => ({
-      denomination: Number(d.denomination),
-      quantity:     Number(d.quantity) || 0,
-      subtotal:     Number(d.denomination) * (Number(d.quantity) || 0),
-    }));
-    const denomSum = processedDenoms.reduce((s, d) => s + d.subtotal, 0);
-    if (Math.abs(denomSum - amount) > 0.01) {
-      throw new ApiError(
-        400,
-        `Denomination sum (Rs.${denomSum}) does not match declared withdrawal (Rs.${amount}).`,
-      );
+    // Validate positive finite amount + denomination breakdown + exact remaining bag denominations
+    const numericAmount = Math.round((Number(amount) || 0) * 100) / 100;
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      throw new ApiError(400, "Withdrawal amount must be greater than zero.");
+    }
+    const { denominations: processedDenoms } = validateDenominationArray(denominations, {
+      expectedAmount: numericAmount,
+      requireNonEmpty: true,
+      label: "BDS withdrawal denominations",
+    });
+
+    const remainingMap = toDenominationMap(slip.denominations || []);
+    for (const w of slip.withdrawals || []) {
+      const wMap = toDenominationMap(w.denominations || []);
+      for (const [denom, qty] of wMap.entries()) {
+        remainingMap.set(denom, (remainingMap.get(denom) || 0) - qty);
+      }
+    }
+    for (const d of processedDenoms) {
+      const avail = remainingMap.get(d.denomination) || 0;
+      if (avail < d.quantity) {
+        throw new ApiError(
+          400,
+          `Insufficient ₹${d.denomination} notes in deposit bag: need ${d.quantity}, have ${Math.max(0, avail)}.`
+        );
+      }
     }
 
-    // Validate against remaining amount
     const alreadyWithdrawn = (slip.withdrawals || []).reduce(
       (s, w) => s + (Number(w.amount) || 0), 0,
     );
     const remainingAmount = slip.amount - alreadyWithdrawn;
-    if (amount > remainingAmount + 0.01) {
+    if (numericAmount > remainingAmount + 0.01) {
       throw new ApiError(
         400,
-        `Cannot withdraw Rs.${amount}: only Rs.${remainingAmount.toFixed(2)} remains in this slip.`,
+        `Cannot withdraw Rs.${numericAmount}: only Rs.${remainingAmount.toFixed(2)} remains in this slip.`,
       );
     }
 
-    // Journal: Dr Cash-Payments / Cr Cash-In-Transit
+    // Journal: Dr Cash-Payments / Cr Cash-In-Transit (PAYMENT voucher!)
     const cashInTransitAccount = await getCashInTransitAccount(workspaceId, companyId, userId, session);
     const cashPaymentsAccount  = await findOrCreateSystemAccount(
       workspaceId, companyId, userId,
@@ -688,19 +756,38 @@ const withdrawFromBankDepositSlip = async (workspaceId, companyId, userId, paylo
     );
 
     const wdNarration = narration || `Partial withdrawal from BDS ${slip.slipNumber}`;
-    const withdrawalVoucher = await createAndPostContraVoucher(
-      workspaceId, companyId, userId, new Date(), wdNarration, slip.slipNumber,
+    const wdVoucherNumber = await voucherNumberService.generateVoucherNumber(
+      companyId, workspaceId, VOUCHER_TYPE.PAYMENT, { session }
+    );
+    const withdrawalVoucher = await journalVoucherRepository.createVoucher(
+      {
+        workspaceId,
+        companyId,
+        voucherNumber: wdVoucherNumber,
+        voucherDate: resolveSlipVoucherDate(new Date()),
+        voucherType: VOUCHER_TYPE.PAYMENT,
+        referenceNumber: slip.slipNumber,
+        narration: wdNarration,
+        totalDebit: numericAmount,
+        totalCredit: numericAmount,
+        createdBy: userId,
+      },
+      { session }
+    );
+    await journalLineRepository.createLines(
       [
-        { accountId: cashPaymentsAccount._id, debit: amount,  credit: 0,      narration: wdNarration },
-        { accountId: cashInTransitAccount._id, debit: 0,      credit: amount,  narration: wdNarration },
+        { workspaceId, companyId, voucherId: withdrawalVoucher._id, accountId: cashPaymentsAccount._id, debit: numericAmount, credit: 0, narration: wdNarration },
+        { workspaceId, companyId, voucherId: withdrawalVoucher._id, accountId: cashInTransitAccount._id, debit: 0, credit: numericAmount, narration: wdNarration },
       ],
-      session,
+      { session }
+    );
+    await journalPostingService.postJournalVoucher(
+      withdrawalVoucher._id, companyId, workspaceId, userId, { session }
     );
 
-    // Append to slip.withdrawals[]
     slip.withdrawals = slip.withdrawals || [];
     slip.withdrawals.push({
-      amount,
+      amount: numericAmount,
       denominations: processedDenoms,
       journalVoucherId: withdrawalVoucher._id,
       withdrawnBy: userId,
@@ -710,13 +797,15 @@ const withdrawFromBankDepositSlip = async (workspaceId, companyId, userId, paylo
     await slip.save({ session });
 
     await session.commitTransaction();
-    session.endSession();
 
     return getBankDepositSlipById(slip._id, companyId, workspaceId);
   } catch (error) {
-    await session.abortTransaction();
-    session.endSession();
+    if (typeof session.inTransaction === "function" ? session.inTransaction() : true) {
+      await session.abortTransaction();
+    }
     throw error;
+  } finally {
+    session.endSession();
   }
 };
 

@@ -476,32 +476,47 @@ const bounceCheque = async (id, companyId, workspaceId, userId, payload) => {
 //    Reverses the pending journal entry via journalCancellationService
 // ---------------------------------------------------------------------------
 const cancelCheque = async (id, companyId, workspaceId, userId, payload) => {
-  const cheque = await mongoose
-    .model("Cheque")
-    .findOne({ _id: id, companyId, workspaceId, isDeleted: false });
+  const session = await mongoose.startSession();
+  session.startTransaction();
 
-  if (!cheque) throw new ApiError(404, "Cheque not found");
-  if (cheque.status !== CHEQUE_STATUS.PENDING) {
-    throw new ApiError(400, `Only PENDING cheques can be cancelled. Current status: ${cheque.status}`);
+  try {
+    const cheque = await mongoose
+      .model("Cheque")
+      .findOne({ _id: id, companyId, workspaceId, isDeleted: false })
+      .session(session);
+
+    if (!cheque) throw new ApiError(404, "Cheque not found");
+    if (cheque.status !== CHEQUE_STATUS.PENDING) {
+      throw new ApiError(400, `Only PENDING cheques can be cancelled. Current status: ${cheque.status}`);
+    }
+
+    // Reverse the pending journal entry inside the same transaction
+    if (cheque.pendingJournalVoucherId) {
+      await journalCancellationService.cancelJournalVoucher(
+        cheque.pendingJournalVoucherId,
+        companyId,
+        workspaceId,
+        userId,
+        { session, reason: payload?.reason || "Cheque cancelled" },
+      );
+    }
+
+    cheque.status = CHEQUE_STATUS.CANCELLED;
+    cheque.cancelledAt = new Date();
+    cheque.cancelledBy = userId;
+    cheque.cancellationReason = payload?.reason || null;
+    await cheque.save({ session });
+
+    await session.commitTransaction();
+    return getChequeById(cheque._id, companyId, workspaceId);
+  } catch (error) {
+    if (typeof session.inTransaction === "function" ? session.inTransaction() : true) {
+      await session.abortTransaction();
+    }
+    throw error;
+  } finally {
+    session.endSession();
   }
-
-  // Reverse the pending journal entry
-  if (cheque.pendingJournalVoucherId) {
-    await journalCancellationService.cancelJournalVoucher(
-      cheque.pendingJournalVoucherId,
-      companyId,
-      workspaceId,
-      userId,
-    );
-  }
-
-  cheque.status = CHEQUE_STATUS.CANCELLED;
-  cheque.cancelledAt = new Date();
-  cheque.cancelledBy = userId;
-  cheque.cancellationReason = payload?.reason || null;
-  await cheque.save();
-
-  return getChequeById(cheque._id, companyId, workspaceId);
 };
 
 // ---------------------------------------------------------------------------

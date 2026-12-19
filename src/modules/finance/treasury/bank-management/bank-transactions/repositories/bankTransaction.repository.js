@@ -1,6 +1,10 @@
 import mongoose from "mongoose";
 import BankTransaction from "../models/bankTransaction.model.js";
 import { getBusinessDateRange } from "../../../../../../utils/businessDate.js";
+import { getISTParts } from "../../../../../../utils/istDate.js";
+import sequenceCounterService from "../../../../shared/sequenceCounter.service.js";
+
+const escapeRegex = (s) => String(s || "").trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 const POPULATE_FIELDS = [
   {
@@ -64,7 +68,7 @@ const getBankTransactions = async (
     isDeleted: false,
   };
 
-  if (filters.bankAccountId && filters.bankAccountId !== "all") query.bankAccountId = filters.bankAccountId;
+  if (filters.bankAccountId && filters.bankAccountId !== "all" && mongoose.Types.ObjectId.isValid(filters.bankAccountId)) query.bankAccountId = filters.bankAccountId;
   if (filters.transactionType && filters.transactionType !== "all") query.transactionType = filters.transactionType;
   if (filters.category && filters.category !== "all") query.category = filters.category;
   if (filters.direction && filters.direction !== "all") query.direction = filters.direction;
@@ -96,7 +100,7 @@ const getBankTransactions = async (
   }
 
   if (filters.search) {
-    const searchRegex = new RegExp(filters.search.trim(), "i");
+    const searchRegex = new RegExp(escapeRegex(filters.search), "i");
     query.$or = [
       { transactionNumber: searchRegex },
       { referenceNumber: searchRegex },
@@ -129,7 +133,13 @@ const getBankTransactions = async (
   if (filters.transactionType && filters.transactionType !== "all") aggQuery.transactionType = filters.transactionType;
   if (filters.category && filters.category !== "all") aggQuery.category = filters.category;
   if (filters.direction && filters.direction !== "all") aggQuery.direction = filters.direction;
-  if (filters.status && filters.status !== "all") aggQuery.status = filters.status;
+  if (filters.shiftId && mongoose.Types.ObjectId.isValid(filters.shiftId)) aggQuery.shiftId = new mongoose.Types.ObjectId(filters.shiftId);
+  if (filters.businessDayId && mongoose.Types.ObjectId.isValid(filters.businessDayId)) aggQuery.businessDayId = new mongoose.Types.ObjectId(filters.businessDayId);
+  if (filters.status && filters.status !== "all") {
+    aggQuery.status = filters.status;
+  } else {
+    aggQuery.status = { $ne: "CANCELLED" };
+  }
 
   if (startDt || endDt) {
     aggQuery.transactionDate = {};
@@ -139,7 +149,7 @@ const getBankTransactions = async (
 
 
   if (filters.search) {
-    const searchRegex = new RegExp(filters.search.trim(), "i");
+    const searchRegex = new RegExp(escapeRegex(filters.search), "i");
     aggQuery.$or = [
       { transactionNumber: searchRegex },
       { referenceNumber: searchRegex },
@@ -284,26 +294,12 @@ const getBankTransactions = async (
 };
 
 const getNextTransactionNumber = async (companyId, workspaceId, options = {}) => {
-  const year = new Date().getFullYear();
-  const prefix = `BT-${year}-`;
-
-  const last = await BankTransaction.findOne({
-    companyId,
-    workspaceId,
-    transactionNumber: { $regex: `^${prefix}` },
-  })
-    .sort({ transactionNumber: -1 })
-    .select("transactionNumber")
-    .session(options.session || null);
-
-  let seq = 1;
-  if (last) {
-    const parts = last.transactionNumber.split("-");
-    const lastSeq = parseInt(parts[parts.length - 1]);
-    if (!isNaN(lastSeq)) seq = lastSeq + 1;
-  }
-
-  return `${prefix}${String(seq).padStart(5, "0")}`;
+  const year = getISTParts(new Date()).year;
+  return sequenceCounterService.generateFormattedNumber(companyId, "BT", "BT", {
+    year,
+    padLength: 5,
+    session: options.session || null,
+  });
 };
 
 export default {

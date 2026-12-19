@@ -8,6 +8,7 @@ import openingBalancesModule from "./opening-balances/openingBalances.module.js"
 import treasuryModule from "./treasury/treasury.module.js";
 import reportsModule from "./reports/reports.module.js";
 import gstLedgerModule from "./gst-ledger/gstLedger.module.js";
+import expenseModule from "./expenses/expense.module.js";
 
 const router = Router();
 
@@ -37,6 +38,9 @@ router.use(reportsModule.path, reportsModule.router);
 
 // Mount GST ledger routes
 router.use(gstLedgerModule.path, gstLedgerModule.router);
+
+// Mount Expense management routes
+router.use(expenseModule.path, expenseModule.router);
 
 export default router;
 

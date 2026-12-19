@@ -196,7 +196,8 @@ const updateJournalVoucher = async (
         companyId,
         workspaceId,
         normalizedLines,
-        parsedDate
+        parsedDate,
+        { session }
       );
 
       const { totalDebit, totalCredit } = calculateJournalTotals(normalizedLines);

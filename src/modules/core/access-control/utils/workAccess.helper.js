@@ -62,7 +62,6 @@ const BUSINESS_SCOPED_MODULES = new Set([
   "financial-period",
   "journal-voucher",
   "ledger",
-  "expense",
   "payment",
   "bank-account",
   "bank-transaction",

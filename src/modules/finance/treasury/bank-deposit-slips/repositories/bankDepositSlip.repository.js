@@ -3,6 +3,7 @@ import BankDepositSlip from "../models/bankDepositSlip.model.js";
 import {
   BANK_DEPOSIT_SLIP_NUMBER_PREFIX,
 } from "../constants/bankDepositSlip.constant.js";
+import { getISTParts } from "../../../../../utils/istDate.js";
 
 // ── Populate helpers ──────────────────────────────────────────────────────────
 
@@ -144,7 +145,7 @@ const getSlips = async (workspaceId, companyId, filters = {}, options = {}) => {
 // ── Slip number generator ─────────────────────────────────────────────────────
 
 const getNextSlipNumber = async (companyId, workspaceId, options = {}) => {
-  const year = new Date().getFullYear();
+  const year = getISTParts(new Date()).year;
   const prefix = `${BANK_DEPOSIT_SLIP_NUMBER_PREFIX}-${year}-`;
 
   const last = await BankDepositSlip.findOne({

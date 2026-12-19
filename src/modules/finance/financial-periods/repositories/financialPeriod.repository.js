@@ -1,5 +1,7 @@
 import mongoose from "mongoose";
 import FinancialPeriod from "../models/financialPeriod.model.js";
+import ApiError from "../../../../utils/ApiError.js";
+import { IST_OFFSET_MS, getISTDateString, getISTParts } from "../../../../utils/istDate.js";
 
 const createPeriod = async (payload, options = {}) => {
   const [period] = await FinancialPeriod.create([payload], {
@@ -34,17 +36,51 @@ const findOverlapPeriod = async (
   periodType,
   startDate,
   endDate,
-  options = {}
+  options = {},
+  workspaceId = null
 ) => {
   if (!mongoose.Types.ObjectId.isValid(companyId)) {
     return null;
   }
 
-  return FinancialPeriod.findOne({
+  const query = {
     companyId,
     periodType,
     startDate: { $lte: new Date(endDate) },
     endDate: { $gte: new Date(startDate) },
+  };
+  if (workspaceId && mongoose.Types.ObjectId.isValid(workspaceId)) {
+    query.workspaceId = workspaceId;
+  }
+
+  return FinancialPeriod.findOne(query).session(options.session || null);
+};
+
+const findClosedOrLockedPeriodByDate = async (
+  companyId,
+  workspaceId,
+  date,
+  options = {}
+) => {
+  if (
+    !mongoose.Types.ObjectId.isValid(companyId) ||
+    !mongoose.Types.ObjectId.isValid(workspaceId)
+  ) {
+    return null;
+  }
+
+  const queryDate = new Date(date);
+  if (Number.isNaN(queryDate.getTime())) {
+    throw new ApiError(400, "Invalid date supplied for financial period lookup");
+  }
+
+  return FinancialPeriod.findOne({
+    companyId,
+    workspaceId,
+    periodType: { $in: ["YEAR", "QUARTER", "MONTH", "ADJUSTMENT"] },
+    status: { $ne: "OPEN" },
+    startDate: { $lte: queryDate },
+    endDate: { $gte: queryDate },
   }).session(options.session || null);
 };
 
@@ -63,6 +99,11 @@ const findPeriodByDate = async (
   }
 
   const queryDate = new Date(date);
+  if (Number.isNaN(queryDate.getTime())) {
+    throw new ApiError(400, "Invalid date supplied for financial period lookup");
+  }
+
+  const session = options.session || null;
 
   let period = await FinancialPeriod.findOne({
     companyId,
@@ -70,17 +111,23 @@ const findPeriodByDate = async (
     periodType,
     startDate: { $lte: queryDate },
     endDate: { $gte: queryDate },
-  }).session(options.session || null);
+  }).session(session);
 
   if (!period && periodType === "YEAR") {
-    // Auto-provision standard Indian financial year (April 1 to March 31) if none exists
-    const month = queryDate.getMonth();
-    const year = queryDate.getFullYear();
-    const startYear = month >= 3 ? year : year - 1;
+    // Auto-provision standard Indian financial year (April 1 00:00 IST to March 31 23:59:59.999 IST)
+    const { year, month } = getISTParts(queryDate);
+    const startYear = month >= 4 ? year : year - 1;
     const endYear = startYear + 1;
-    const startDate = new Date(Date.UTC(startYear, 3, 1, 0, 0, 0, 0));
-    const endDate = new Date(Date.UTC(endYear, 2, 31, 23, 59, 59, 999));
+    const startDate = new Date(Date.UTC(startYear, 3, 1, 0, 0, 0, 0) - IST_OFFSET_MS);
+    const endDate = new Date(Date.UTC(endYear, 2, 31, 23, 59, 59, 999) - IST_OFFSET_MS);
     const periodCode = `FY-${startYear}-${String(endYear).slice(-2)}`;
+
+    // Auto-provision outside the caller's write transaction when possible so concurrent E11000
+    // cannot abort an active multi-document transaction.
+    const provisionSession =
+      session && typeof session.inTransaction === "function" && session.inTransaction()
+        ? null
+        : session;
 
     try {
       const [newPeriod] = await FinancialPeriod.create(
@@ -96,21 +143,72 @@ const findPeriodByDate = async (
             isCurrent: true,
           },
         ],
-        { session: options.session || null }
+        provisionSession ? { session: provisionSession } : undefined
       );
       period = newPeriod;
-    } catch {
+    } catch (err) {
+      if (err?.code !== 11000) {
+        throw err;
+      }
       period = await FinancialPeriod.findOne({
         companyId,
         workspaceId,
         periodType,
         startDate: { $lte: queryDate },
         endDate: { $gte: queryDate },
-      }).session(options.session || null);
+      }).session(provisionSession);
     }
   }
 
   return period;
+};
+
+/**
+ * Ensures the date sits inside an OPEN YEAR period AND is NOT blocked by any
+ * overlapping CLOSED or LOCKED YEAR / QUARTER / MONTH / ADJUSTMENT period.
+ */
+const assertPeriodOpen = async (companyId, workspaceId, date, options = {}) => {
+  const queryDate = new Date(date);
+  if (Number.isNaN(queryDate.getTime())) {
+    throw new ApiError(400, "Invalid date supplied for financial period validation");
+  }
+
+  const closedSubPeriod = await findClosedOrLockedPeriodByDate(
+    companyId,
+    workspaceId,
+    queryDate,
+    options
+  );
+  if (closedSubPeriod) {
+    throw new ApiError(
+      400,
+      `Cannot write transactions to Financial Period (${closedSubPeriod.periodCode}, ${closedSubPeriod.periodType}) because it is ${closedSubPeriod.status}`
+    );
+  }
+
+  const yearPeriod = await findPeriodByDate(
+    companyId,
+    workspaceId,
+    queryDate,
+    "YEAR",
+    options
+  );
+
+  if (!yearPeriod) {
+    throw new ApiError(
+      400,
+      `Voucher date (${getISTDateString(queryDate)}) does not fall within any configured Financial Period`
+    );
+  }
+
+  if (yearPeriod.status !== "OPEN") {
+    throw new ApiError(
+      400,
+      `Cannot write transactions to Financial Period (${yearPeriod.periodCode}) because it is ${yearPeriod.status}`
+    );
+  }
+
+  return yearPeriod;
 };
 
 const getPeriods = async (
@@ -144,11 +242,12 @@ const getPeriods = async (
   }
 
   const sort = options.sort || { startDate: -1 };
+  const session = options.session || null;
 
   if (options.all === true) {
     const periods = await FinancialPeriod.find(query)
       .sort(sort)
-      .session(options.session || null);
+      .session(session);
     return { periods, total: periods.length };
   }
 
@@ -156,14 +255,22 @@ const getPeriods = async (
   const limit = Math.min(100, Math.max(1, parseInt(options.limit) || 20));
   const skip = (page - 1) * limit;
 
-  const [periods, total] = await Promise.all([
-    FinancialPeriod.find(query)
+  // Run sequentially when an active ClientSession is supplied (Mongoose 9 / MongoDB driver rule).
+  let periods;
+  let total;
+  if (session) {
+    periods = await FinancialPeriod.find(query)
       .sort(sort)
       .skip(skip)
       .limit(limit)
-      .session(options.session || null),
-    FinancialPeriod.countDocuments(query).session(options.session || null),
-  ]);
+      .session(session);
+    total = await FinancialPeriod.countDocuments(query).session(session);
+  } else {
+    [periods, total] = await Promise.all([
+      FinancialPeriod.find(query).sort(sort).skip(skip).limit(limit),
+      FinancialPeriod.countDocuments(query),
+    ]);
+  }
 
   return { periods, total, page, limit };
 };
@@ -172,6 +279,8 @@ export default {
   createPeriod,
   findPeriodByIdCompanyAndWorkspace,
   findOverlapPeriod,
+  findClosedOrLockedPeriodByDate,
   findPeriodByDate,
+  assertPeriodOpen,
   getPeriods,
 };

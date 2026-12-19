@@ -1,0 +1,88 @@
+export const EXPENSE_STATUS = {
+  DRAFT: "DRAFT",
+  POSTED: "POSTED",
+  CANCELLED: "CANCELLED",
+};
+
+export const EXPENSE_PAYMENT_STATUS = {
+  UNPAID: "UNPAID",
+  PARTIAL: "PARTIAL",
+  PAID: "PAID",
+};
+
+export const EXPENSE_PAYMENT_SOURCE_TYPE = {
+  CASH_COUNTER: "CASH_COUNTER",
+  BANK_ACCOUNT: "BANK_ACCOUNT",
+};
+
+export const EXPENSE_CASH_PARTITION = {
+  RUNNING: "running",
+  FROZEN: "frozen",
+};
+
+export const EXPENSE_PAYMENT_MODE = {
+  CASH: "CASH",
+  UPI: "UPI",
+  BANK_TRANSFER: "BANK_TRANSFER",
+  NEFT: "NEFT",
+  RTGS: "RTGS",
+  IMPS: "IMPS",
+  CHEQUE: "CHEQUE",
+  CARD: "CARD",
+};
+
+export const EXPENSE_BANK_PAYMENT_MODES = [
+  EXPENSE_PAYMENT_MODE.UPI,
+  EXPENSE_PAYMENT_MODE.BANK_TRANSFER,
+  EXPENSE_PAYMENT_MODE.NEFT,
+  EXPENSE_PAYMENT_MODE.RTGS,
+  EXPENSE_PAYMENT_MODE.IMPS,
+  EXPENSE_PAYMENT_MODE.CHEQUE,
+  EXPENSE_PAYMENT_MODE.CARD,
+];
+
+export const EXPENSE_CATEGORY_KIND = {
+  SALARY: "SALARY",
+  RENT: "RENT",
+  UTILITY: "UTILITY",
+  MAINTENANCE: "MAINTENANCE",
+  PACKAGING: "PACKAGING",
+  FREIGHT: "FREIGHT",
+  COMMUNICATION: "COMMUNICATION",
+  CLEANING: "CLEANING",
+  STATIONERY: "STATIONERY",
+  STAFF_WELFARE: "STAFF_WELFARE",
+  BANK_FEE: "BANK_FEE",
+  LEGAL_LICENSE: "LEGAL_LICENSE",
+  MARKETING: "MARKETING",
+  GENERAL: "GENERAL",
+};
+
+export const EXPENSE_GST_RATES = [0, 5, 12, 18, 28];
+
+export const EXPENSE_CATEGORY_STATUS = {
+  ACTIVE: "active",
+  INACTIVE: "inactive",
+};
+
+export const EXPENSE_PAYMENT_RECORD_STATUS = {
+  POSTED: "POSTED",
+  CANCELLED: "CANCELLED",
+};
+
+export const EXPENSE_ICON_KEYS = [
+  "home",
+  "users",
+  "zap",
+  "wrench",
+  "package",
+  "truck",
+  "wifi",
+  "sparkles",
+  "file-text",
+  "coffee",
+  "landmark",
+  "shield",
+  "megaphone",
+  "receipt",
+];

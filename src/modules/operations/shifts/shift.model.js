@@ -36,12 +36,16 @@ const shiftSchema = new mongoose.Schema(
       index: true,
     },
 
-    /** Logical business date — derived from the parent BusinessDay.businessDate.
-     *  Always set from businessDay.businessDate at shift creation time.
-     *  Retained for backward-compatible queries (e.g. date-range reports). */
+    /** Logical IST calendar date — derived from the parent BusinessDay.businessDate. */
     date: {
       type: Date,
       required: true,
+      index: true,
+    },
+    /** Explicit IST calendar date key ("YYYY-MM-DD") matching parent BusinessDay. */
+    istDate: {
+      type: String,
+      trim: true,
       index: true,
     },
     shiftNo: {
@@ -98,6 +102,20 @@ const shiftSchema = new mongoose.Schema(
       ref: "User",
       default: null,
     },
+    autoClosed: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    autoClosedAt: {
+      type: Date,
+      default: null,
+    },
+    autoCloseReason: {
+      type: String,
+      trim: true,
+      default: "",
+    },
     // cashAccountId removed — branch cash is now tracked via BranchCash (one per branch)
     // branchId already identifies the cash context
 
@@ -109,7 +127,6 @@ const shiftSchema = new mongoose.Schema(
     expectedClosingCashAmount: {
       type: Number,
       default: 0,
-      min: 0,
     },
     actualClosingCashAmount: {
       type: Number,
@@ -209,18 +226,16 @@ const shiftSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
-    // Total cash-collected from sales during this shift.
+    // Net cash-collected from sales minus cash refunds during this shift (can be negative on return-heavy days).
     // Populated at shift-close so day-closing can sum per-shift without re-querying invoices.
     cashSalesTotal: {
       type: Number,
       default: 0,
-      min: 0,
     },
-    // Total UPI collected from sales during this shift (populated at shift close).
+    // Net UPI collected from sales minus UPI refunds during this shift (can be negative on return-heavy days).
     upiSalesTotal: {
       type: Number,
       default: 0,
-      min: 0,
     },
     // Total Split payment invoices amount (populated at shift close).
     splitSalesTotal: {
@@ -415,6 +430,38 @@ const shiftSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+    // First-class operational cash buckets (computed directly from running CashTransactions!)
+    cashExpenseTotal: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    cashExpenseCount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    cashPurchaseTotal: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    cashPurchaseCount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    otherCashInTotal: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    otherCashOutTotal: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+
     // Per-QR breakdown for Customer Advance & Credit UPI payments
     advanceCreditUpiBreakdown: [
       {
@@ -429,6 +476,10 @@ const shiftSchema = new mongoose.Schema(
         qrImageUrl: { type: String, default: null },
         transactionCount: { type: Number, default: 0 },
         totalAmount: { type: Number, default: 0 },
+        advanceCount: { type: Number, default: 0 },
+        advanceAmount: { type: Number, default: 0 },
+        creditCount: { type: Number, default: 0 },
+        creditAmount: { type: Number, default: 0 },
         sourceType: { type: String, enum: ["ADVANCE", "CREDIT", "MIXED"], default: "MIXED" },
       }
     ],
@@ -488,6 +539,18 @@ const shiftSchema = new mongoose.Schema(
         amount: { type: Number, default: 0 },
       },
       split: {
+        count: { type: Number, default: 0 },
+        amount: { type: Number, default: 0 },
+      },
+      creditNote: {
+        count: { type: Number, default: 0 },
+        amount: { type: Number, default: 0 },
+      },
+      advance: {
+        count: { type: Number, default: 0 },
+        amount: { type: Number, default: 0 },
+      },
+      credit: {
         count: { type: Number, default: 0 },
         amount: { type: Number, default: 0 },
       },
@@ -618,5 +681,14 @@ const shiftSchema = new mongoose.Schema(
 shiftSchema.index({ branchId: 1, date: 1, shiftNo: 1 }, { unique: true });
 // Unique shift number within a Business Day
 shiftSchema.index({ businessDayId: 1, shiftNo: 1 }, { unique: true, sparse: true });
+// At most one active (open or closing) shift per branch at a time
+shiftSchema.index(
+  { branchId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { status: { $in: ["open", "closing"] } },
+    name: "unique_active_shift_per_branch",
+  }
+);
 
 export const Shift = mongoose.model("Shift", shiftSchema);

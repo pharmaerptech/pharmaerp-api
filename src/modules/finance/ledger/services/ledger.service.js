@@ -16,16 +16,12 @@ const createLedgerEntry = async (session, payload) => {
     narration,
   } = payload;
 
-  console.log("createLedgerEntry payload:", { workspaceId, companyId, accountId, voucherId });
-
   const account = await accountRepository.findAccountByIdCompanyAndWorkspace(
     accountId,
     companyId,
     workspaceId,
     { session }
   );
-
-  console.log("Found account:", account?._id || null);
 
   if (!account) {
     throw new ApiError(404, "Account not found for ledger entry");
@@ -82,11 +78,6 @@ const createLedgerEntry = async (session, payload) => {
     { session }
   );
 
-  console.log("--- LEDGER ENTRY CREATED ---");
-  console.log(`Account ID: ${accountId}`);
-  console.log(`Voucher: ${voucherNumber}`);
-  console.log(`Debit: ${debit}, Credit: ${credit}, Running Balance: ${runningBalance}`);
-
   return entry.toSafeObject();
 };
 
@@ -139,9 +130,9 @@ const recalculateLedger = async (
   // Re-sequence all subsequent running balances without disturbing updatedAt timestamps
   for (const entry of entries) {
     if (isAssetOrExpense) {
-      currentBalance = currentBalance + (entry.debit || 0) - (entry.credit || 0);
+      currentBalance = Math.round((currentBalance + (entry.debit || 0) - (entry.credit || 0)) * 100) / 100;
     } else {
-      currentBalance = currentBalance + (entry.credit || 0) - (entry.debit || 0);
+      currentBalance = Math.round((currentBalance + (entry.credit || 0) - (entry.debit || 0)) * 100) / 100;
     }
     entry.runningBalance = currentBalance;
     await Ledger.updateOne(

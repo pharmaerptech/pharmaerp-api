@@ -8,6 +8,15 @@ import branchCashService from "../../finance/treasury/cash-management/branch-cas
 import ApiError from "../../../utils/ApiError.js";
 import { getTimePeriod, periodIdToLabel } from "../../../utils/timePeriod.js";
 import { getBusinessDateRange } from "../../../utils/businessDate.js";
+import { getTodayISTString } from "../../../utils/istDate.js";
+import {
+  getSessionISTDate,
+  isBusinessDayForTodayIST,
+} from "../shared/sessionGuard.js";
+import {
+  fetchShiftOperationalCashBuckets,
+  computeExpectedDrawerCash,
+} from "../shared/shiftCashSummary.helper.js";
 
 import branchCashRepository from "../../finance/treasury/cash-management/branch-cash/repositories/branchCash.repository.js";
 import journalPostingService from "../../finance/journal-vouchers/services/journalPosting.service.js";
@@ -15,6 +24,10 @@ import PaymentQr from "../../finance/treasury/payment-qr/models/paymentQr.model.
 import CustomerAdvanceTransaction from "../../parties/customers/models/customerAdvanceTransaction.model.js";
 import bankTransactionService from "../../finance/treasury/bank-management/bank-transactions/services/bankTransaction.service.js";
 import BankAccount from "../../finance/treasury/bank-management/bank-accounts/models/bankAccount.model.js";
+// Register referenced schemas used by .populate() when invoked from cron or CLI scripts
+import "../../parties/customers/models/customer.model.js";
+import "../../platform/global-catalog/bank-master/models/bankMaster.model.js";
+import "../../core/users/models/user.model.js";
 import { getUpiClearingAccount } from "../../finance/treasury/shared/findOrCreateSystemAccount.js";
 import {
   BANK_TRANSACTION_TYPE,
@@ -25,12 +38,21 @@ import {
 } from "../../finance/treasury/bank-management/bank-transactions/constants/bankTransaction.constant.js";
 
 export const openShift = async (data) => {
-  const { workspaceId, companyId, branchId, date } = data;
+  const { workspaceId, companyId, branchId } = data;
 
-  // Guard 1: An OPEN Business Day must exist for this branch.
+  // Guard 1: An OPEN Business Day for TODAY (IST) must exist for this branch.
   const openDay = await getOpenBusinessDay(branchId);
   if (!openDay) {
-    throw new ApiError(400, "No open Business Day found for this branch. Please open a Business Day first before starting a shift.");
+    throw new ApiError(400, "No open Business Day found for this branch. Please open today's Business Day first before starting a shift.");
+  }
+  if (!isBusinessDayForTodayIST(openDay)) {
+    const expiredIst = getSessionISTDate(openDay, "businessDate");
+    const err = new ApiError(
+      409,
+      `Business Day (${expiredIst}) expired at 12:00 AM IST and is on hold until closed. Please close it and open today's Business Day (${getTodayISTString()}) first.`
+    );
+    err.code = "BUSINESS_DAY_EXPIRED_MIDNIGHT";
+    throw err;
   }
   if (openDay.status === "closing") {
     throw new ApiError(400, "Business Day closing is currently in progress. Cannot open a new shift.");
@@ -90,8 +112,9 @@ export const openShift = async (data) => {
 
   const shift = await Shift.create({
     ...data,
-    // Derive date from the active Business Day (not from user input)
+    // Derive date & istDate strictly from the active today Business Day
     date: openDay.businessDate,
+    istDate: getSessionISTDate(openDay, "businessDate") || getTodayISTString(),
     businessDayId: openDay._id,
     openingFloatAmount,
     openingDenominations,
@@ -122,14 +145,19 @@ export const openShift = async (data) => {
  * @param {number} carryForwardAmount        - how much to keep as running (rest becomes frozen)
  * @param {Array}  frozenDenominations       - denomination breakdown of frozen portion
  */
-export const closeShift = async (
+const closeShiftInternal = async (
   shiftId,
   userId,
-  actualClosingCashAmount,
-  closingDenominations = [],
-  note,
-  carryForwardAmount = 0,
-  frozenDenominations = []
+  {
+    actualClosingCashAmount = 0,
+    closingDenominations = [],
+    note = "",
+    carryForwardAmount = 0,
+    frozenDenominations = [],
+    isAutoClose = false,
+    autoCloseReason = "",
+    closedAtOverride = null,
+  } = {}
 ) => {
   const shift = await Shift.findById(shiftId);
   if (!shift) throw new ApiError(404, "Shift not found");
@@ -137,18 +165,19 @@ export const closeShift = async (
     throw new ApiError(400, "Shift is not active or ready for closing");
   }
 
-  // Validate carryForwardAmount
-  const safeCarry = Math.max(0, Number(carryForwardAmount) || 0);
-  const totalCash = Math.max(0, Number(actualClosingCashAmount) || 0);
+  let safeCarry = Math.max(0, Number(carryForwardAmount) || 0);
+  let totalCash = Math.max(0, Number(actualClosingCashAmount) || 0);
 
-  if (safeCarry > totalCash) {
+  if (!isAutoClose && safeCarry > totalCash) {
     throw new ApiError(
       400,
       `Carry-forward amount (₹${safeCarry}) cannot exceed actual closing cash (₹${totalCash})`
     );
   }
 
-  const frozenAmount = totalCash - safeCarry;
+  let frozenAmount = isAutoClose ? 0 : totalCash - safeCarry;
+
+  const shiftEnd = closedAtOverride || new Date();
 
   // ── Calculate expected cash and sales totals dynamically ─────────────────
   const query = {
@@ -157,16 +186,15 @@ export const closeShift = async (
     isDeleted: false,
     $or: [
       { shiftId: shift._id },
-      { createdAt: { $gte: shift.openedAt || shift.createdAt, $lte: new Date() } },
+      { shiftId: null, createdAt: { $gte: shift.openedAt || shift.createdAt, $lte: shiftEnd } },
     ],
   };
 
   if (shift.branchId) query.branchId = shift.branchId;
 
-  const [salesInvoices, salesReturns] = await Promise.all([
-    SalesInvoice.find(query).populate("customerId", "name phone"),
-    SalesReturn.find(query).populate("customerId", "name phone").catch(() => []),
-  ]);
+  const salesInvoices = await SalesInvoice.find(query).populate("customerId", "name phone");
+  // Do NOT silently swallow SalesReturn errors — aborting prevents closing with overstated cash!
+  const salesReturns = await SalesReturn.find(query).populate("customerId", "name phone");
   const invoices = [...salesInvoices, ...salesReturns];
 
   let totalCashSales = 0;
@@ -337,7 +365,9 @@ export const closeShift = async (
       returnInvoiceCount += 1;
       const billTotal = Math.abs(Number(inv.grandTotal || 0));
       returnSalesTotal += billTotal;
-      const isSplit = inv.paymentMethod === "Split";
+      const isSplit =
+        inv.paymentMethod === "Split" ||
+        (Array.isArray(inv.payments) && inv.payments.length > 1);
       const pMethod = String(inv.paymentMethod || "CASH").toUpperCase();
       const retType = String(inv.returnType || "").toLowerCase();
 
@@ -358,8 +388,8 @@ export const closeShift = async (
             } else if (pt.includes("ADVANCE") || pt.includes("WALLET")) {
               returnAdvanceTotal += amt;
             } else if (pt.includes("CREDIT_NOTE") || pt.includes("CREDITNOTE")) {
-            creditNoteSalesTotal += amt;
-          } else if (pt.includes("CREDIT")) {
+              returnCreditNoteTotal += amt;
+            } else if (pt.includes("CREDIT")) {
               returnCreditTotal += amt;
             }
           }
@@ -368,14 +398,20 @@ export const closeShift = async (
         returnAdvanceTotal += billTotal;
         returnBreakdown.advance.count += 1;
         returnBreakdown.advance.amount += billTotal;
-      } else if (retType === "credit_note" || pMethod.includes("CREDIT")) {
-        returnCreditTotal += billTotal;
-        returnBreakdown.credit.count += 1;
-        returnBreakdown.credit.amount += billTotal;
+      } else if (
+        retType === "credit_note" ||
+        pMethod.includes("CREDIT_NOTE") ||
+        pMethod.includes("CREDITNOTE")
+      ) {
+        // Track credit_note strictly in returnCreditNoteTotal (never double-count into returnCreditTotal!)
         returnCreditNoteTotal += billTotal;
         if (!returnBreakdown.creditNote) returnBreakdown.creditNote = { count: 0, amount: 0 };
         returnBreakdown.creditNote.count += 1;
         returnBreakdown.creditNote.amount += billTotal;
+      } else if (pMethod.includes("CREDIT")) {
+        returnCreditTotal += billTotal;
+        returnBreakdown.credit.count += 1;
+        returnBreakdown.credit.amount += billTotal;
       } else if (pMethod.includes("UPI") || pMethod.includes("QR")) {
         upiSalesTotal -= billTotal;
         returnUpiTotal += billTotal;
@@ -483,7 +519,8 @@ export const closeShift = async (
         if (netCashTendered < billSplitCash) {
           const cashDiff = billSplitCash - netCashTendered;
           billSplitCash = netCashTendered;
-          totalCashSales = Math.max(0, totalCashSales - cashDiff);
+          // Preserve net-negative cash balance on return-heavy shifts!
+          totalCashSales -= cashDiff;
         }
       }
 
@@ -546,16 +583,18 @@ export const closeShift = async (
   }
 
   // ── Customer Advance & Credit Settlement Tracking for this Shift ─────────
-  const advanceTxs = await CustomerAdvanceTransaction.find({
+  // NOTE: CustomerAdvanceTransaction schema has NO `isDeleted` field — do NOT filter isDeleted:false (Bug C2)!
+  const advanceQuery = {
     workspaceId: shift.workspaceId,
     companyId: shift.companyId,
     status: "ACTIVE",
-    isDeleted: false,
+    ...(shift.branchId ? { branchId: shift.branchId } : {}),
     $or: [
       { shiftId: shift._id },
-      { createdAt: { $gte: shift.openedAt || shift.createdAt, $lte: new Date() } },
+      { shiftId: null, createdAt: { $gte: shift.openedAt || shift.createdAt, $lte: shiftEnd } },
     ],
-  }).lean();
+  };
+  const advanceTxs = await CustomerAdvanceTransaction.find(advanceQuery).lean();
 
   let advanceCashTotal = 0;
   let advanceCashTendered = 0;
@@ -602,6 +641,9 @@ export const closeShift = async (
   };
 
   for (const tx of advanceTxs) {
+    if (tx.shiftId && shift._id && String(tx.shiftId._id || tx.shiftId) !== String(shift._id)) {
+      continue;
+    }
     const isReceipt = tx.type === "RECEIPT" || tx.type === "ADVANCE_RECEIVED";
     const isCreditSettled = tx.type === "CREDIT_SETTLED" || tx.type === "SETTLEMENT";
     const pMethod = String(tx.paymentMethod || "Cash").toUpperCase();
@@ -634,22 +676,30 @@ export const closeShift = async (
     }
   }
 
-  // Compute manual deposit / withdrawal totals already recorded on the shift
-  // (these are populated by branchCash.service when deposit/withdraw APIs are called
-  //  during the open shift — we now include them in the expected-cash formula)
-  const totalManualDeposits = (shift.manualDeposits || []).reduce((s, d) => s + (d.amount || 0), 0);
-  const totalManualWithdrawalsFromRunning = (shift.manualWithdrawals || [])
-    .filter((w) => w.source === "running")
-    .reduce((s, w) => s + (w.amount || 0), 0);
+  // First-class operational cash buckets directly from running POSTED CashTransactions (zero manualWithdrawals hack!)
+  const opBuckets = await fetchShiftOperationalCashBuckets(shift, {
+    endTime: shiftEnd,
+  });
 
-  // Expected = Opening + Cash Sales + Customer Advance Cash + Customer Credit Cash + Deposits into Running − Withdrawals from Running
-  const expectedCash =
-    shift.openingFloatAmount +
-    totalCashSales +
-    advanceCashTotal +
-    creditCashTotal +
-    totalManualDeposits -
-    totalManualWithdrawalsFromRunning;
+  const { expectedCash } = computeExpectedDrawerCash({
+    openingFloatAmount: shift.openingFloatAmount,
+    totalCashSales,
+    advanceCashTotal,
+    creditCashTotal,
+    manualDeposits: shift.manualDeposits,
+    manualWithdrawals: shift.manualWithdrawals,
+    cashExpenseTotal: opBuckets.cashExpenseTotal,
+    cashPurchaseTotal: opBuckets.cashPurchaseTotal,
+    otherCashInTotal: opBuckets.otherCashInTotal,
+    otherCashOutTotal: opBuckets.otherCashOutTotal,
+  });
+
+  shift.cashExpenseTotal = opBuckets.cashExpenseTotal;
+  shift.cashExpenseCount = opBuckets.cashExpenseCount;
+  shift.cashPurchaseTotal = opBuckets.cashPurchaseTotal;
+  shift.cashPurchaseCount = opBuckets.cashPurchaseCount;
+  shift.otherCashInTotal = opBuckets.otherCashInTotal;
+  shift.otherCashOutTotal = opBuckets.otherCashOutTotal;
 
   // ── Check for Denomination-wise Adjustment ───────────────────────────────
   let isAdjusted = false;
@@ -658,71 +708,84 @@ export const closeShift = async (
   if (shift.branchId) {
     const balance = await branchCashRepository.findBalanceByBranchId(shift.branchId, shift.companyId);
     const runningDenoms = balance?.runningDenominations || [];
-    const expectedMap = new Map(runningDenoms.map(d => [Number(d.denomination), Number(d.quantity) || 0]));
-    const closingMap = new Map(closingDenominations.map(d => [Number(d.denomination), Number(d.count || d.quantity) || 0]));
-    
-    // Build expectedDenominations array
-    expectedDenominations = Array.from(expectedMap.entries()).map(([denom, count]) => ({
-      denomination: denom,
-      count: count,
-      amount: denom * count
-    })).filter(d => d.count > 0);
+    const expectedMap = new Map();
+    for (const d of runningDenoms) {
+      const k = Number(d.denomination);
+      expectedMap.set(k, (expectedMap.get(k) || 0) + (Number(d.quantity) || 0));
+    }
+    const closingMap = new Map();
+    for (const d of closingDenominations) {
+      const k = Number(d.denomination);
+      closingMap.set(k, (closingMap.get(k) || 0) + (Number(d.count !== undefined ? d.count : d.quantity) || 0));
+    }
 
-    for (const d of [500, 200, 100, 50, 20, 10, 5, 2, 1]) {
-      const expCount = expectedMap.get(d) || 0;
-      const actCount = closingMap.get(d) || 0;
-      if (expCount !== actCount) {
-        isAdjusted = true;
-        adjustedDenominations.push({
-          denomination: d,
-          expectedCount: expCount,
-          actualCount: actCount
-        });
+    expectedDenominations = Array.from(expectedMap.entries())
+      .map(([denom, count]) => ({ denomination: denom, count, amount: denom * count }))
+      .filter((d) => d.count > 0);
+
+    if (!isAutoClose) {
+      const allDenomKeys = new Set([500, 200, 100, 50, 20, 10, 5, 2, 1, ...expectedMap.keys(), ...closingMap.keys()]);
+      for (const d of [...allDenomKeys].sort((a, b) => b - a)) {
+        const expCount = expectedMap.get(d) || 0;
+        const actCount = closingMap.get(d) || 0;
+        if (expCount !== actCount) {
+          isAdjusted = true;
+          adjustedDenominations.push({
+            denomination: d,
+            expectedCount: expCount,
+            actualCount: actCount,
+          });
+        }
       }
     }
   }
+
+  let effectiveClosingDenominations = closingDenominations;
+  if (isAutoClose) {
+    // Auto-close carries expected cash & current running denominations forward untouched
+    totalCash = Math.max(0, expectedCash);
+    safeCarry = totalCash;
+    frozenAmount = 0;
+    effectiveClosingDenominations = expectedDenominations;
+    isAdjusted = false;
+    adjustedDenominations = [];
+  }
+
+  const cashDifferenceAmount = isAutoClose
+    ? 0
+    : Math.round((totalCash - expectedCash) * 100) / 100;
+  const hasFinancialVariance = Math.abs(cashDifferenceAmount) > 0.005;
 
   // ── Freeze excess cash into frozen reserve OR apply adjustment ──────────
-  if ((frozenAmount > 0 || isAdjusted) && shift.branchId) {
-    try {
-      await branchCashService.freezeAtShiftClose(
+  if (!isAutoClose && (frozenAmount > 0 || isAdjusted) && shift.branchId) {
+    const freezeRes = await branchCashService.freezeAtShiftClose(
+      shift.branchId.toString(),
+      shift.companyId.toString(),
+      userId,
+      frozenAmount,
+      frozenDenominations,
+      effectiveClosingDenominations
+    );
+
+    if (frozenAmount > 0 && freezeRes) {
+      await branchCashService.pushFreezeAuditEntry(
         shift.branchId.toString(),
         shift.companyId.toString(),
-        userId,
-        frozenAmount,
-        frozenDenominations,
-        closingDenominations  // full counted denominations for carry-forward calculation
+        { frozenAmount, shiftId: shift._id, userId }
       );
-      
-      if (frozenAmount > 0) {
-        // Log freeze event to frozenLedger for day-closing timeline
-        await branchCashService.pushFreezeAuditEntry(
-          shift.branchId.toString(),
-          shift.companyId.toString(),
-          { frozenAmount, shiftId: shift._id, userId },
-        );
-      }
-    } catch (freezeErr) {
-      console.warn("[Shift] freezeAtShiftClose warning:", freezeErr.message);
-      // Non-fatal if BranchCash hasn't been initialised yet (legacy data)
     }
   }
 
-  // ── Post Shift Adjustment (if adjusted) ────────────
-  const cashDifferenceAmount = totalCash - expectedCash;
-  if (isAdjusted && shift.branchId) {
-    try {
-      await branchCashService.postShiftAdjustment(
-        shift.workspaceId.toString(),
-        shift.companyId.toString(),
-        userId,
-        shift.branchId.toString(),
-        cashDifferenceAmount,
-        shift._id.toString()
-      );
-    } catch (adjErr) {
-      console.warn("[Shift] postShiftAdjustment warning:", adjErr.message);
-    }
+  // ── Post Shift Adjustment strictly when there is an actual financial variance (Bug H2!) ──
+  if (!isAutoClose && hasFinancialVariance && shift.branchId) {
+    await branchCashService.postShiftAdjustment(
+      shift.workspaceId.toString(),
+      shift.companyId.toString(),
+      userId,
+      shift.branchId.toString(),
+      cashDifferenceAmount,
+      shift._id.toString()
+    );
   }
 
   // ── Capture Branch Cash Snapshot ─────────────────────────────────────────
@@ -746,7 +809,7 @@ export const closeShift = async (
   // ── Update shift record ──────────────────────────────────────────────────
   shift.expectedClosingCashAmount = expectedCash;
   shift.actualClosingCashAmount = totalCash;
-  shift.closingDenominations = closingDenominations;
+  shift.closingDenominations = effectiveClosingDenominations;
   shift.expectedDenominations = expectedDenominations;
   shift.adjustedDenominations = adjustedDenominations;
   shift.cashDifferenceAmount = cashDifferenceAmount;
@@ -978,15 +1041,21 @@ export const closeShift = async (
   }
   shift.advanceCreditUpiBreakdown = advanceCreditUpiBreakdown;
 
-  // Kept for backward compat, zeroed since fund transfers are deprecated
-  shift.totalFundWithdrawals = 0;
-  shift.totalFundDeposits = 0;
   shift.status = "closed";
 
-  const now = new Date();
+  const now = shiftEnd;
   shift.closedAt = now;
-  shift.closedBy = userId;
-  if (note) shift.note = note;
+  shift.closedBy = isAutoClose ? null : userId;
+  if (isAutoClose) {
+    shift.autoClosed = true;
+    shift.autoClosedAt = new Date();
+    shift.autoCloseReason = autoCloseReason || "Auto-closed at midnight IST";
+  }
+  if (note) {
+    shift.note = note;
+  } else if (isAutoClose && !shift.note) {
+    shift.note = autoCloseReason || "Auto-closed at midnight IST";
+  }
 
   const closePeriod = getTimePeriod(now);
   const openLabel = periodIdToLabel(shift.openPeriod || "morning");
@@ -1001,11 +1070,12 @@ export const closeShift = async (
 
   const { dateFilter } = getBusinessDateRange(shift.date);
 
+  const escapedBaseName = baseName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const sameNameCount = await Shift.countDocuments({
     branchId: shift.branchId,
     date: dateFilter,
     status: "closed",
-    shiftName: { $regex: `^${baseName}`, $options: "i" },
+    shiftName: { $regex: `^${escapedBaseName}`, $options: "i" },
     _id: { $ne: shift._id },
   });
 
@@ -1039,6 +1109,7 @@ export const closeShift = async (
 
     if (pendingBankTxs.length > 0) {
       hasLegacyPendingFlushed = true;
+      const actingUserId = userId || shift.openedBy || shift.createdBy || null;
       for (const bt of pendingBankTxs) {
         if (bt.journalVoucherId) {
           try {
@@ -1046,7 +1117,7 @@ export const closeShift = async (
               bt.journalVoucherId,
               shift.companyId,
               shift.workspaceId,
-              userId
+              actingUserId
             );
           } catch (postErr) {
             console.error(`[Shift] Error posting legacy JV ${bt.journalVoucherId} for BT ${bt._id}:`, postErr);
@@ -1054,7 +1125,7 @@ export const closeShift = async (
         }
         bt.status = "POSTED";
         bt.postedAt = now;
-        bt.postedBy = userId;
+        bt.postedBy = actingUserId;
         await bt.save();
       }
     }
@@ -1066,7 +1137,9 @@ export const closeShift = async (
   // Shift close NO LONGER creates individual or shift-level BankTransactions in Treasury.
   // All net UPI collections (sales, advances, credit settlements) are held in SYS-UPI-CLEARING
   // and will be consolidated into exactly ONE BankTransaction per bank account when the Business Day is closed.
-  shift.upiSettlementStatus = "PENDING_BUSINESS_DAY_CLOSE";
+  const netShiftUpi =
+    Math.round((Number(upiSalesTotal || 0) + Number(advanceUpiTotal || 0) + Number(creditUpiTotal || 0)) * 100) / 100;
+  shift.upiSettlementStatus = netShiftUpi > 0 ? "PENDING_BUSINESS_DAY_CLOSE" : "NOT_APPLICABLE";
 
   // If this shift was opened without a businessDayId (e.g. opened before migration),
   // automatically link it to the currently open BusinessDay for this branch
@@ -1093,14 +1166,59 @@ export const closeShift = async (
   return shift;
 };
 
+export const closeShift = async (
+  shiftId,
+  userId,
+  actualClosingCashAmount,
+  closingDenominations = [],
+  note,
+  carryForwardAmount = 0,
+  frozenDenominations = []
+) => {
+  return closeShiftInternal(shiftId, userId, {
+    actualClosingCashAmount,
+    closingDenominations,
+    note,
+    carryForwardAmount,
+    frozenDenominations,
+    isAutoClose: false,
+  });
+};
+
+export const autoCloseShift = async (shiftId, options = {}) => {
+  const { reason = "Auto-closed at midnight IST", closedAtOverride = null } = options;
+  return closeShiftInternal(shiftId, null, {
+    isAutoClose: true,
+    autoCloseReason: reason,
+    closedAtOverride,
+  });
+};
+
 export const cancelShift = async (shiftId, userId, note) => {
   const shift = await Shift.findById(shiftId);
   if (!shift) throw new ApiError(404, "Shift not found");
   if (shift.status === "closed") throw new ApiError(400, "Closed shift cannot be cancelled");
+  if (shift.status === "cancelled") throw new ApiError(400, "Shift is already cancelled");
+
+  const [invCount, retCount] = await Promise.all([
+    SalesInvoice.countDocuments({ shiftId: shift._id, isDeleted: false, status: { $ne: "Cancelled" } }),
+    SalesReturn.countDocuments({ shiftId: shift._id, isDeleted: false, status: { $ne: "Cancelled" } }),
+  ]);
+  if (invCount > 0 || retCount > 0) {
+    throw new ApiError(
+      400,
+      `Cannot cancel shift with ${invCount} invoice(s) and ${retCount} return(s) attached. Close the shift instead.`
+    );
+  }
+  if ((shift.manualDeposits || []).length > 0 || (shift.manualWithdrawals || []).length > 0) {
+    throw new ApiError(400, "Cannot cancel shift with manual cash movements recorded.");
+  }
 
   shift.status = "cancelled";
   shift.closedAt = new Date();
   shift.closedBy = userId;
+  shift.closingInitiatedAt = null;
+  shift.closingInitiatedBy = null;
   if (note) shift.note = note;
 
   await shift.save();

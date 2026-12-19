@@ -8,6 +8,26 @@ import {
   BANK_TRANSACTION_PAYMENT_MODE,
   BANK_TRANSACTION_CATEGORY,
 } from "../constants/bankTransaction.constant.js";
+
+const resolvePaymentMode = (transactionType) => {
+  switch (String(transactionType || "").toUpperCase()) {
+    case BANK_TRANSACTION_TYPE.UPI:
+      return BANK_TRANSACTION_PAYMENT_MODE.UPI;
+    case BANK_TRANSACTION_TYPE.CHEQUE:
+      return BANK_TRANSACTION_PAYMENT_MODE.CHEQUE;
+    case BANK_TRANSACTION_TYPE.NEFT:
+      return BANK_TRANSACTION_PAYMENT_MODE.NEFT;
+    case BANK_TRANSACTION_TYPE.RTGS:
+      return BANK_TRANSACTION_PAYMENT_MODE.RTGS;
+    case BANK_TRANSACTION_TYPE.IMPS:
+      return BANK_TRANSACTION_PAYMENT_MODE.IMPS;
+    case BANK_TRANSACTION_TYPE.DEPOSIT:
+    case BANK_TRANSACTION_TYPE.WITHDRAWAL:
+      return BANK_TRANSACTION_PAYMENT_MODE.CASH;
+    default:
+      return BANK_TRANSACTION_PAYMENT_MODE.OTHER;
+  }
+};
 import accountBalanceRepository from "../../../../account-balances/repositories/accountBalance.repository.js";
 
 import BankAccount from "../../bank-accounts/models/bankAccount.model.js";
@@ -250,6 +270,10 @@ const createBankTransaction = async (
     }
 
     // 9. Save the Bank Transaction record
+    const txStatus = payload.status || BANK_TRANSACTION_STATUS.POSTED;
+    if (txStatus === BANK_TRANSACTION_STATUS.CANCELLED) {
+      throw new ApiError(400, "Cannot create a bank transaction with CANCELLED status");
+    }
     const txPayload = {
       workspaceId,
       companyId,
@@ -260,16 +284,16 @@ const createBankTransaction = async (
       paymentMode: payload.paymentMode || resolvePaymentMode(transactionType),
       category: payload.category || null,
       direction,
-      amount,
+      amount: Number(amount),
       referenceNumber: referenceNumber || null,
       narration: narration || null,
       counterpartyAccountId: offsetLedgerAccountId,
       journalVoucherId: journalVoucher._id,
       shiftId: payload.shiftId || null,
       businessDayId: payload.businessDayId || null,
-      status: payload.status || BANK_TRANSACTION_STATUS.POSTED,
-      postedAt: payload.status === BANK_TRANSACTION_STATUS.PENDING_SHIFT_CLOSE ? null : new Date(),
-      postedBy: payload.status === BANK_TRANSACTION_STATUS.PENDING_SHIFT_CLOSE ? null : userId,
+      status: txStatus,
+      postedAt: txStatus === BANK_TRANSACTION_STATUS.PENDING_SHIFT_CLOSE ? null : new Date(),
+      postedBy: txStatus === BANK_TRANSACTION_STATUS.PENDING_SHIFT_CLOSE ? null : userId,
       createdBy: userId,
     };
 
@@ -286,7 +310,9 @@ const createBankTransaction = async (
     return getBankTransactionById(bankTransaction._id, companyId, workspaceId);
   } catch (error) {
     if (!providedSession) {
-      await session.abortTransaction();
+      if (typeof session.inTransaction === "function" ? session.inTransaction() : true) {
+        await session.abortTransaction();
+      }
       session.endSession();
     }
     throw error;
@@ -340,10 +366,14 @@ const cancelBankTransaction = async (
   companyId,
   workspaceId,
   userId,
-  payload,
+  payload = {},
+  options = {},
 ) => {
-  const session = await mongoose.startSession();
-  session.startTransaction();
+  const providedSession = options.session;
+  const session = providedSession || (await mongoose.startSession());
+  if (!providedSession) {
+    session.startTransaction();
+  }
 
   try {
     const bankTransaction = await mongoose
@@ -359,23 +389,32 @@ const cancelBankTransaction = async (
       throw new ApiError(400, "Bank Transaction is already cancelled");
     }
 
-    await session.commitTransaction();
-    session.endSession();
-
-    // Reverse the journal voucher (manages its own session internally)
     if (
-      bankTransaction.status === BANK_TRANSACTION_STATUS.POSTED &&
-      bankTransaction.journalVoucherId
+      !options.allowParentCancel &&
+      bankTransaction.category === BANK_TRANSACTION_CATEGORY.UPI_SETTLEMENT
+    ) {
+      throw new ApiError(
+        409,
+        "Cannot cancel a Business Day UPI settlement transaction directly."
+      );
+    }
+
+    // Cancel BOTH POSTED and DRAFT (PENDING_SHIFT_CLOSE) journal vouchers INSIDE the same transaction!
+    if (
+      (bankTransaction.status === BANK_TRANSACTION_STATUS.POSTED ||
+        bankTransaction.status === BANK_TRANSACTION_STATUS.PENDING_SHIFT_CLOSE) &&
+      bankTransaction.journalVoucherId &&
+      !options.skipJournalCancel
     ) {
       await journalCancellationService.cancelJournalVoucher(
         bankTransaction.journalVoucherId,
         companyId,
         workspaceId,
         userId,
+        { session, reason: payload?.reason || "Bank transaction cancelled" },
       );
     }
 
-    // Update the bank transaction status
     await mongoose.model("BankTransaction").updateOne(
       { _id: bankTransaction._id },
       {
@@ -386,17 +425,23 @@ const cancelBankTransaction = async (
           cancellationReason: payload?.reason || null,
         },
       },
+      { session },
     );
+
+    if (!providedSession) {
+      await session.commitTransaction();
+    }
 
     return getBankTransactionById(bankTransaction._id, companyId, workspaceId);
   } catch (error) {
-    try {
+    if (!providedSession && (typeof session.inTransaction === "function" ? session.inTransaction() : true)) {
       await session.abortTransaction();
-    } catch (_) {
-      /* already committed or aborted */
     }
-    session.endSession();
     throw error;
+  } finally {
+    if (!providedSession) {
+      session.endSession();
+    }
   }
 };
 

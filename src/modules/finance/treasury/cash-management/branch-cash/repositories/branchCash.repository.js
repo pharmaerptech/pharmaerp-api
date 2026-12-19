@@ -1,79 +1,67 @@
-import mongoose from "mongoose";
+import ApiError from "../../../../../../utils/ApiError.js";
 import BranchCash from "../models/branchCash.model.js";
 import BranchCashBalance from "../models/branchCashBalance.model.js";
-
-// ─────────────────────────────────────────────────────────────────────────────
-// HELPERS
-// ─────────────────────────────────────────────────────────────────────────────
-
-const STANDARD_DENOMINATIONS = [500, 200, 100, 50, 20, 10, 5, 2, 1];
-
-const decomposeCashAmount = (amount) => {
-  let rem = Math.max(0, Math.round(Number(amount) || 0));
-  const result = [];
-  for (const denom of STANDARD_DENOMINATIONS) {
-    if (rem >= denom) {
-      const count = Math.floor(rem / denom);
-      rem = rem % denom;
-      result.push({ denomination: denom, quantity: count, subtotal: denom * count });
-    }
-  }
-  return result;
-};
+import {
+  STANDARD_DENOMINATIONS,
+  round2,
+  decomposeCashAmount,
+  validateDenominationArray,
+  toDenominationMap,
+  sumDenominations,
+} from "../utils/denomination.util.js";
 
 /**
  * Merge a denomination delta into an existing denominations array.
  * mode = "add" | "subtract"
- * Clamps to 0 on subtract (no negative quantities).
- * Self-heals any duplicate denomination entries in the existing array.
+ * By default, throws ApiError(400) if subtracting would go below 0 (never silently clamps!).
  */
-const mergeDenominations = (existing, delta, mode) => {
-  const map = new Map();
-  (existing || []).forEach((d) => {
-    const denom = Number(d.denomination);
-    if (!isNaN(denom)) {
-      const current = map.get(denom) || { denomination: denom, quantity: 0, subtotal: 0 };
-      map.set(denom, {
-        denomination: denom,
-        quantity: current.quantity + (Number(d.quantity) || 0),
-        subtotal: denom * (current.quantity + (Number(d.quantity) || 0)),
-      });
-    }
-  });
+const mergeDenominations = (existing, delta, mode, { allowClamp = false } = {}) => {
+  const map = toDenominationMap(existing);
 
-  for (const d of delta || []) {
-    const denom = Number(d.denomination);
-    if (isNaN(denom)) continue;
-    const qty = Number(d.quantity) || 0;
-    const current = map.get(denom) || { denomination: denom, quantity: 0, subtotal: 0 };
-    const newQty = mode === "add" ? current.quantity + qty : current.quantity - qty;
-    map.set(denom, {
-      denomination: denom,
-      quantity: Math.max(0, newQty),
-      subtotal: denom * Math.max(0, newQty),
-    });
+  for (const raw of delta || []) {
+    const denom = Number(raw?.denomination);
+    const qty = Number(raw?.quantity !== undefined ? raw.quantity : raw?.count) || 0;
+    if (!Number.isFinite(denom) || denom <= 0) {
+      throw new ApiError(400, `Invalid denomination value: ${raw?.denomination}`);
+    }
+    if (!Number.isFinite(qty) || qty < 0 || !Number.isInteger(qty)) {
+      throw new ApiError(
+        400,
+        `Denomination quantity for ₹${denom} must be a non-negative integer`
+      );
+    }
+    if (qty === 0) continue;
+
+    const currentQty = map.get(denom) || 0;
+    const newQty = mode === "add" ? currentQty + qty : currentQty - qty;
+    if (mode === "subtract" && newQty < 0 && !allowClamp) {
+      throw new ApiError(
+        400,
+        `Insufficient denomination ₹${denom}: need ${qty}, have ${currentQty}`
+      );
+    }
+    map.set(denom, Math.max(0, newQty));
   }
 
-  return [...map.values()]
-    .filter((d) => d.quantity > 0)
+  return [...map.entries()]
+    .filter(([, qty]) => qty > 0)
+    .map(([denomination, quantity]) => ({
+      denomination,
+      quantity,
+      subtotal: round2(denomination * quantity),
+    }))
     .sort((a, b) => b.denomination - a.denomination);
 };
 
 /**
  * Compute the running/frozen totals directly from denomination sums.
- * This is the canonical source of truth — no scalar fields are used.
  */
 const computeTotals = (balance) => {
   if (!balance) return { runningTotal: 0, frozenTotal: 0 };
-  const runningTotal = (balance.runningDenominations || []).reduce(
-    (s, d) => s + (Number(d.denomination) || 0) * (Number(d.quantity) || 0),
-    0,
-  );
-  const frozenTotal = (balance.frozenDenominations || []).reduce(
-    (s, d) => s + (Number(d.denomination) || 0) * (Number(d.quantity) || 0),
-    0,
-  );
-  return { runningTotal, frozenTotal };
+  return {
+    runningTotal: sumDenominations(balance.runningDenominations),
+    frozenTotal: sumDenominations(balance.frozenDenominations),
+  };
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -96,7 +84,10 @@ const findBalanceByBranchId = async (branchId, companyId, options = {}) => {
 
 const findAllByCompany = async (workspaceId, companyId, options = {}) => {
   const { session } = options;
-  const query = BranchCash.find({ workspaceId, companyId, isActive: true }).populate("branchId", "name branchCode");
+  const query = BranchCash.find({ workspaceId, companyId, isActive: true }).populate(
+    "branchId",
+    "name branchCode"
+  );
   if (session) query.session(session);
   return query.lean(false);
 };
@@ -115,36 +106,43 @@ const createBranchCashBalance = async (payload, options = {}) => {
   const { session } = options;
   const [doc] = await BranchCashBalance.create(
     [payload],
-    session ? { session } : {},
+    session ? { session } : {}
   );
   return doc;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// DENOMINATION BALANCE MUTATIONS
-// These are the ONLY mutations allowed — no scalar cash fields exist any more.
-// All running/frozen totals are derived by summing denominations.
+// DENOMINATION BALANCE MUTATIONS (STRICT — NO CLAMPING, NO INVERTED SUBTRACT)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/**
- * Add denominations to the running partition.
- * Also recalculates and persists runningTotal from the merged denominations.
- */
 const addRunningDenominations = async (
   branchId,
   companyId,
   denominations,
   userId,
-  options = {},
+  options = {}
 ) => {
-  const { session } = options;
-  let bal = await BranchCashBalance.findOne({ branchId, companyId }).session(session);
+  const { session = null, workspaceId = null } = options;
+  const { denominations: cleanDenoms } = validateDenominationArray(denominations, {
+    label: "running denominations",
+  });
+
+  const bal = await BranchCashBalance.findOne({ branchId, companyId }).session(session);
   if (!bal) {
-    const merged = mergeDenominations([], denominations, "add");
-    const runningTotal = merged.reduce((s, d) => s + d.subtotal, 0);
+    let resolvedWorkspaceId = workspaceId;
+    if (!resolvedWorkspaceId) {
+      const bc = await BranchCash.findOne({ branchId, companyId }).select("workspaceId").session(session);
+      resolvedWorkspaceId = bc?.workspaceId || null;
+    }
+    if (!resolvedWorkspaceId) {
+      throw new ApiError(404, "Branch cash balance not initialized");
+    }
+    const merged = mergeDenominations([], cleanDenoms, "add");
+    const runningTotal = sumDenominations(merged);
     const [createdBal] = await BranchCashBalance.create(
       [
         {
+          workspaceId: resolvedWorkspaceId,
           branchId,
           companyId,
           runningTotal,
@@ -155,16 +153,16 @@ const addRunningDenominations = async (
           lastUpdatedBy: userId,
         },
       ],
-      session ? { session } : {},
+      session ? { session } : {}
     );
     return createdBal;
   }
 
-  const merged = mergeDenominations(bal.runningDenominations, denominations, "add");
-  const runningTotal = merged.reduce((s, d) => s + d.subtotal, 0);
+  const merged = mergeDenominations(bal.runningDenominations, cleanDenoms, "add");
+  const runningTotal = sumDenominations(merged);
 
   return BranchCashBalance.findOneAndUpdate(
-    { branchId, companyId },
+    { _id: bal._id, branchId, companyId },
     {
       $set: {
         runningDenominations: merged,
@@ -173,48 +171,38 @@ const addRunningDenominations = async (
         lastUpdatedBy: userId,
       },
     },
-    { new: true, session },
+    { new: true, session }
   );
 };
 
 /**
  * Subtract denominations from the running partition.
+ * NEVER creates or adds to a missing balance doc; NEVER silently clamps to 0.
  */
 const subtractRunningDenominations = async (
   branchId,
   companyId,
   denominations,
   userId,
-  options = {},
+  options = {}
 ) => {
-  const { session } = options;
-  let bal = await BranchCashBalance.findOne({ branchId, companyId }).session(session);
+  const { session = null, allowClamp = false } = options;
+  const { denominations: cleanDenoms } = validateDenominationArray(denominations, {
+    label: "running denominations",
+  });
+
+  const bal = await BranchCashBalance.findOne({ branchId, companyId }).session(session);
   if (!bal) {
-    const merged = mergeDenominations([], denominations, "add");
-    const runningTotal = merged.reduce((s, d) => s + d.subtotal, 0);
-    const [createdBal] = await BranchCashBalance.create(
-      [
-        {
-          branchId,
-          companyId,
-          runningTotal,
-          runningDenominations: merged,
-          frozenTotal: 0,
-          frozenDenominations: [],
-          lastUpdatedAt: new Date(),
-          lastUpdatedBy: userId,
-        },
-      ],
-      session ? { session } : {},
-    );
-    return createdBal;
+    throw new ApiError(404, "Branch cash balance not initialized");
   }
 
-  const merged = mergeDenominations(bal.runningDenominations, denominations, "subtract");
-  const runningTotal = merged.reduce((s, d) => s + d.subtotal, 0);
+  const merged = mergeDenominations(bal.runningDenominations, cleanDenoms, "subtract", {
+    allowClamp,
+  });
+  const runningTotal = sumDenominations(merged);
 
   return BranchCashBalance.findOneAndUpdate(
-    { branchId, companyId },
+    { _id: bal._id, branchId, companyId },
     {
       $set: {
         runningDenominations: merged,
@@ -223,16 +211,13 @@ const subtractRunningDenominations = async (
         lastUpdatedBy: userId,
       },
     },
-    { new: true, session },
+    { new: true, session }
   );
 };
 
 /**
  * Deduct running cash for a refund, cash dispensing, or withdrawal.
- * Handles exact note deductions and customer change.
- * If the drawer does not contain enough of those specific smaller note denominations,
- * it decomposes the target remaining balance so that runningTotal decreases accurately
- * without negative note quantities or denomination drift.
+ * Rejects uninitialized balances and insufficient total cash (never clamps to 0).
  */
 const deductRunningCash = async (
   branchId,
@@ -241,67 +226,90 @@ const deductRunningCash = async (
   dispensedDenoms = [],
   changeDenoms = [],
   userId = null,
-  options = {},
+  options = {}
 ) => {
-  const { session } = options;
+  const { session = null, allowDecompose = true } = options;
   const bal = await BranchCashBalance.findOne({ branchId, companyId }).session(session);
-  if (!bal) return null;
-
-  const oldTotal = (bal.runningDenominations || []).reduce(
-    (s, d) => s + (Number(d.denomination) || 0) * (Number(d.quantity) || 0),
-    0
-  );
-  const targetTotal = Math.max(0, Math.round((oldTotal - Number(netAmount || 0)) * 100) / 100);
-
-  // 1. Try standard denomination subtraction and addition
-  let merged = mergeDenominations(bal.runningDenominations, dispensedDenoms, "subtract");
-  if (Array.isArray(changeDenoms) && changeDenoms.length > 0) {
-    merged = mergeDenominations(merged, changeDenoms, "add");
+  if (!bal) {
+    throw new ApiError(404, "Branch cash balance not initialized");
   }
 
-  const mergedTotal = merged.reduce((s, d) => s + d.subtotal, 0);
+  const oldTotal = sumDenominations(bal.runningDenominations);
+  const net = round2(netAmount);
+  if (!Number.isFinite(net) || net < 0) {
+    throw new ApiError(400, "Deduction amount must be a non-negative finite number");
+  }
+
+  const targetTotal = round2(oldTotal - net);
+  if (targetTotal < -0.005) {
+    throw new ApiError(
+      400,
+      `Insufficient running cash: need ₹${net.toFixed(2)}, have ₹${oldTotal.toFixed(2)}`
+    );
+  }
+  const safeTargetTotal = Math.max(0, targetTotal);
+
+  let merged;
+  try {
+    merged = mergeDenominations(bal.runningDenominations, dispensedDenoms, "subtract", {
+      allowClamp: false,
+    });
+    if (Array.isArray(changeDenoms) && changeDenoms.length > 0) {
+      merged = mergeDenominations(merged, changeDenoms, "add");
+    }
+  } catch (err) {
+    if (!allowDecompose) throw err;
+    merged = decomposeCashAmount(safeTargetTotal);
+  }
 
   let finalDenoms = merged;
-  if (Math.abs(mergedTotal - targetTotal) >= 0.01) {
-    // If exact notes weren't present in the drawer to cover the full deduction,
-    // decompose targetTotal into standard denominations so the runningTotal
-    // accurately reflects the cash dispensed
-    finalDenoms = decomposeCashAmount(targetTotal);
+  const mergedTotal = sumDenominations(merged);
+  if (Math.abs(mergedTotal - safeTargetTotal) >= 0.01) {
+    if (!allowDecompose) {
+      throw new ApiError(
+        400,
+        `Denomination mismatch during deduction (expected ₹${safeTargetTotal.toFixed(2)}, got ₹${mergedTotal.toFixed(2)})`
+      );
+    }
+    finalDenoms = decomposeCashAmount(safeTargetTotal);
   }
 
   return BranchCashBalance.findOneAndUpdate(
-    { branchId, companyId },
+    { _id: bal._id, branchId, companyId },
     {
       $set: {
         runningDenominations: finalDenoms,
-        runningTotal: targetTotal,
+        runningTotal: sumDenominations(finalDenoms),
         lastUpdatedAt: new Date(),
         lastUpdatedBy: userId,
       },
     },
-    { new: true, session },
+    { new: true, session }
   );
 };
 
-/**
- * Add denominations to the frozen partition.
- */
 const addFrozenDenominations = async (
   branchId,
   companyId,
   denominations,
   userId,
-  options = {},
+  options = {}
 ) => {
-  const { session } = options;
-  const bal = await BranchCashBalance.findOne({ branchId, companyId }).session(session);
-  if (!bal) return null;
+  const { session = null } = options;
+  const { denominations: cleanDenoms } = validateDenominationArray(denominations, {
+    label: "frozen denominations",
+  });
 
-  const merged = mergeDenominations(bal.frozenDenominations, denominations, "add");
-  const frozenTotal = merged.reduce((s, d) => s + d.subtotal, 0);
+  const bal = await BranchCashBalance.findOne({ branchId, companyId }).session(session);
+  if (!bal) {
+    throw new ApiError(404, "Branch cash balance not initialized");
+  }
+
+  const merged = mergeDenominations(bal.frozenDenominations, cleanDenoms, "add");
+  const frozenTotal = sumDenominations(merged);
 
   return BranchCashBalance.findOneAndUpdate(
-    { branchId, companyId },
+    { _id: bal._id, branchId, companyId },
     {
       $set: {
         frozenDenominations: merged,
@@ -310,29 +318,34 @@ const addFrozenDenominations = async (
         lastUpdatedBy: userId,
       },
     },
-    { new: true, session },
+    { new: true, session }
   );
 };
 
-/**
- * Subtract denominations from the frozen partition.
- */
 const subtractFrozenDenominations = async (
   branchId,
   companyId,
   denominations,
   userId,
-  options = {},
+  options = {}
 ) => {
-  const { session } = options;
-  const bal = await BranchCashBalance.findOne({ branchId, companyId }).session(session);
-  if (!bal) return null;
+  const { session = null, allowClamp = false } = options;
+  const { denominations: cleanDenoms } = validateDenominationArray(denominations, {
+    label: "frozen denominations",
+  });
 
-  const merged = mergeDenominations(bal.frozenDenominations, denominations, "subtract");
-  const frozenTotal = merged.reduce((s, d) => s + d.subtotal, 0);
+  const bal = await BranchCashBalance.findOne({ branchId, companyId }).session(session);
+  if (!bal) {
+    throw new ApiError(404, "Branch cash balance not initialized");
+  }
+
+  const merged = mergeDenominations(bal.frozenDenominations, cleanDenoms, "subtract", {
+    allowClamp,
+  });
+  const frozenTotal = sumDenominations(merged);
 
   return BranchCashBalance.findOneAndUpdate(
-    { branchId, companyId },
+    { _id: bal._id, branchId, companyId },
     {
       $set: {
         frozenDenominations: merged,
@@ -341,72 +354,67 @@ const subtractFrozenDenominations = async (
         lastUpdatedBy: userId,
       },
     },
-    { new: true, session },
+    { new: true, session }
   );
 };
 
 /**
- * Move denominations from running → frozen (at shift close).
- * Subtracts specified denominations from running, adds them to frozen,
- * and recomputes both totals in one atomic document update.
+ * Move denominations from running -> frozen (at shift close).
+ * Strictly validates running sufficiency BEFORE mutating so cash is NEVER minted out of thin air.
  */
 const moveDenominationsRunningToFrozen = async (
   branchId,
   companyId,
   denominations,
   userId,
-  options = {},
+  options = {}
 ) => {
-  const { session } = options;
-  const bal = await BranchCashBalance.findOne({ branchId, companyId }).session(session);
-  if (!bal) return null;
+  const { session = null } = options;
+  const { denominations: cleanDenoms } = validateDenominationArray(denominations, {
+    requireNonEmpty: true,
+    label: "freeze denominations",
+  });
 
-  const newRunning = mergeDenominations(bal.runningDenominations, denominations, "subtract");
-  const newFrozen = mergeDenominations(bal.frozenDenominations, denominations, "add");
-  const runningTotal = newRunning.reduce((s, d) => s + d.subtotal, 0);
-  const frozenTotal = newFrozen.reduce((s, d) => s + d.subtotal, 0);
+  const bal = await BranchCashBalance.findOne({ branchId, companyId }).session(session);
+  if (!bal) {
+    throw new ApiError(404, "Branch cash balance not initialized");
+  }
+
+  const newRunning = mergeDenominations(bal.runningDenominations, cleanDenoms, "subtract", {
+    allowClamp: false,
+  });
+  const newFrozen = mergeDenominations(bal.frozenDenominations, cleanDenoms, "add");
 
   return BranchCashBalance.findOneAndUpdate(
-    { branchId, companyId },
+    { _id: bal._id, branchId, companyId },
     {
       $set: {
         runningDenominations: newRunning,
-        runningTotal,
+        runningTotal: sumDenominations(newRunning),
         frozenDenominations: newFrozen,
-        frozenTotal,
+        frozenTotal: sumDenominations(newFrozen),
         lastUpdatedAt: new Date(),
         lastUpdatedBy: userId,
       },
     },
-    { new: true, session },
+    { new: true, session }
   );
 };
 
-/**
- * Replace running denominations wholesale (used at shift close when the
- * cashier's actual count differs from the system-recorded denominations).
- * The new running denominations ARE the carry-forward for the next shift.
- */
 const setRunningDenominations = async (
   branchId,
   companyId,
   denominations,
   userId,
-  options = {},
+  options = {}
 ) => {
-  const { session } = options;
-  const merged = (denominations || [])
-    .filter((d) => (Number(d.quantity) || 0) > 0)
-    .map((d) => ({
-      denomination: Number(d.denomination),
-      quantity: Number(d.quantity),
-      subtotal: Number(d.denomination) * Number(d.quantity),
-    }))
-    .sort((a, b) => b.denomination - a.denomination);
+  const { session = null } = options;
+  const { denominations: merged, total: runningTotal } = validateDenominationArray(
+    denominations,
+    { label: "running denominations" }
+  );
 
-  const runningTotal = merged.reduce((s, d) => s + d.subtotal, 0);
-
-  return BranchCashBalance.findOneAndUpdate(
+  const updated = await BranchCashBalance.findOneAndUpdate(
     { branchId, companyId },
     {
       $set: {
@@ -416,104 +424,91 @@ const setRunningDenominations = async (
         lastUpdatedBy: userId,
       },
     },
-    { new: true, session },
+    { new: true, session }
   );
+
+  if (!updated) {
+    throw new ApiError(404, "Branch cash balance not initialized");
+  }
+  return updated;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// VALIDATION
+// VALIDATION (aggregates duplicates & coerces numeric keys)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/**
- * Validate that frozen partition has sufficient denominations to cover a request.
- * Throws ApiError if any denomination is insufficient.
- */
-const validateSufficientFrozenDenominations = async (
+const validateDenomsAgainstPool = async (
   branchId,
   companyId,
   denominations,
-  options = {},
+  partition,
+  options = {}
 ) => {
-  const { session } = options;
+  const { session = null } = options;
+  const { denominations: normalized } = validateDenominationArray(denominations, {
+    label: `${partition} denominations`,
+  });
+  if (normalized.length === 0) return;
+
   const bal = await BranchCashBalance.findOne({ branchId, companyId }).session(session);
+  if (!bal) {
+    throw new ApiError(404, "Branch cash balance not initialized");
+  }
 
-  const balMap = new Map(
-    (bal?.frozenDenominations || []).map((d) => [d.denomination, d.quantity]),
-  );
+  const pool = partition === "frozen" ? bal.frozenDenominations : bal.runningDenominations;
+  const balMap = toDenominationMap(pool);
 
-  for (const d of denominations) {
+  for (const d of normalized) {
     const available = balMap.get(d.denomination) || 0;
-    if (available < (d.quantity || 0)) {
-      const { default: ApiError } = await import(
-        "../../../../../../../utils/ApiError.js"
-      );
+    if (available < d.quantity) {
       throw new ApiError(
         400,
-        `Insufficient frozen denomination: need ${d.quantity}× ₹${d.denomination}, have ${available}`,
+        `Insufficient ${partition} denomination: need ${d.quantity}× ₹${d.denomination}, have ${available}`
       );
     }
   }
 };
 
-/**
- * Validate that running partition has sufficient denominations to cover a request.
- */
-const validateSufficientRunningDenominations = async (
+const validateSufficientFrozenDenominations = (
   branchId,
   companyId,
   denominations,
-  options = {},
-) => {
-  const { session } = options;
-  const bal = await BranchCashBalance.findOne({ branchId, companyId }).session(session);
+  options = {}
+) => validateDenomsAgainstPool(branchId, companyId, denominations, "frozen", options);
 
-  const balMap = new Map(
-    (bal?.runningDenominations || []).map((d) => [d.denomination, d.quantity]),
-  );
+const validateSufficientRunningDenominations = (
+  branchId,
+  companyId,
+  denominations,
+  options = {}
+) => validateDenomsAgainstPool(branchId, companyId, denominations, "running", options);
 
-  for (const d of denominations) {
-    const available = balMap.get(d.denomination) || 0;
-    if (available < (d.quantity || 0)) {
-      const { default: ApiError } = await import(
-        "../../../../../../../utils/ApiError.js"
-      );
-      throw new ApiError(
-        400,
-        `Insufficient running denomination: need ${d.quantity}× ₹${d.denomination}, have ${available}`,
-      );
-    }
-  }
-};
-
-/**
- * Append an audit entry to the frozenLedger array.
- * Used by manualWithdraw, freezeAtShiftClose, and bankDepositSlip service.
- */
 const pushFrozenLedgerEntry = async (
   branchId,
   companyId,
   entry,
-  options = {},
+  options = {}
 ) => {
-  const { session } = options;
-  return BranchCashBalance.findOneAndUpdate(
+  const { session = null } = options;
+  const updated = await BranchCashBalance.findOneAndUpdate(
     { branchId, companyId },
     { $push: { frozenLedger: entry } },
-    { new: true, session },
+    { new: true, session }
   );
+  if (!updated) {
+    throw new ApiError(404, "Branch cash balance not initialized");
+  }
+  return updated;
 };
 
-export { computeTotals };
+export { computeTotals, STANDARD_DENOMINATIONS };
 
 export default {
-  // Reads
   findByBranchId,
   findBalanceByBranchId,
   findAllByCompany,
-  // Creates
   createBranchCash,
   createBranchCashBalance,
-  // Denomination-only mutations (single source of truth)
   addRunningDenominations,
   subtractRunningDenominations,
   deductRunningCash,
@@ -522,13 +517,10 @@ export default {
   subtractFrozenDenominations,
   moveDenominationsRunningToFrozen,
   setRunningDenominations,
-  // Validation
   validateSufficientFrozenDenominations,
   validateSufficientRunningDenominations,
-  // Audit
   pushFrozenLedgerEntry,
-  // Helper
   computeTotals,
   decomposeCashAmount,
+  validateDenominationArray,
 };
-

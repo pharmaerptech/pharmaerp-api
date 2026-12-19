@@ -3,6 +3,7 @@ import { jest, describe, it, expect, afterEach } from "@jest/globals";
 
 import journalPostingService from "../../src/modules/finance/journal-vouchers/services/journalPosting.service.js";
 import journalCancellationService from "../../src/modules/finance/journal-vouchers/services/journalCancellation.service.js";
+import journalReversalService from "../../src/modules/finance/journal-vouchers/services/journalReversal.service.js";
 import journalVoucherRepository from "../../src/modules/finance/journal-vouchers/repositories/journalVoucher.repository.js";
 import journalLineRepository from "../../src/modules/finance/journal-vouchers/repositories/journalLine.repository.js";
 import accountBalanceRepository from "../../src/modules/finance/account-balances/repositories/accountBalance.repository.js";
@@ -15,6 +16,7 @@ import Ledger from "../../src/modules/finance/ledger/models/ledger.model.js";
 import GstLedger from "../../src/modules/finance/gst-ledger/models/gstLedger.model.js";
 import CashTransaction from "../../src/modules/finance/treasury/cash-management/cash-transactions/models/cashTransaction.model.js";
 import BankTransaction from "../../src/modules/finance/treasury/bank-management/bank-transactions/models/bankTransaction.model.js";
+import FinancialPeriod from "../../src/modules/finance/financial-periods/models/financialPeriod.model.js";
 
 import invoiceService from "../../src/modules/sales/invoices/services/invoice.service.js";
 import purchaseReturnService from "../../src/modules/catalog/purchase-returns/services/purchaseReturn.service.js";
@@ -59,8 +61,8 @@ describe("Task 1: Core Journal Reversal & Session Safety", () => {
       companyId,
       workspaceId,
       -500,
-      -0,
-      voucherDate,
+      0,
+      null,
       { session: fakeSession }
     );
     expect(accSpy).toHaveBeenNthCalledWith(
@@ -68,30 +70,50 @@ describe("Task 1: Core Journal Reversal & Session Safety", () => {
       accountB,
       companyId,
       workspaceId,
-      -0,
+      0,
       -500,
-      voucherDate,
+      null,
       { session: fakeSession }
     );
     expect(recalcSpy).toHaveBeenCalledTimes(2);
   });
 
-  it("cancelJournalVoucher reuses caller options.session without creating or committing a new session", async () => {
+  it("cancelJournalVoucher reuses caller options.session and posts an immutable compensating reversal entry", async () => {
     const fakeSession = { id: "caller-session" };
     const startSessionSpy = jest.spyOn(mongoose, "startSession");
 
     const voucherDoc = {
       _id: voucherId,
       status: VOUCHER_STATUS.POSTED,
-      save: jest.fn().mockResolvedValue(true),
+      voucherDate: new Date("2026-12-04T00:00:00Z"),
+      toSafeObject() {
+        return { _id: this._id, status: this.status };
+      },
+    };
+    const cancelledDoc = {
+      _id: voucherId,
+      status: VOUCHER_STATUS.CANCELLED,
       toSafeObject() {
         return { _id: this._id, status: this.status };
       },
     };
 
     jest
+      .spyOn(FinancialPeriod, "findOne")
+      .mockReturnValueOnce({
+        session: jest.fn().mockResolvedValue(null),
+      })
+      .mockReturnValueOnce({
+        session: jest.fn().mockResolvedValue({
+          _id: new mongoose.Types.ObjectId(),
+          periodCode: "FY-2026-27",
+          status: "OPEN",
+        }),
+      });
+    jest
       .spyOn(journalVoucherRepository, "findVoucherByIdCompanyAndWorkspace")
-      .mockResolvedValue(voucherDoc);
+      .mockResolvedValueOnce(voucherDoc)
+      .mockResolvedValueOnce(cancelledDoc);
     jest.spyOn(journalLineRepository, "findLinesByVoucherId").mockResolvedValue([
       {
         accountId: accountA,
@@ -107,30 +129,37 @@ describe("Task 1: Core Journal Reversal & Session Safety", () => {
       },
     ]);
     const revSpy = jest
-      .spyOn(journalPostingService, "reverseJournalVoucherBalances")
-      .mockResolvedValue();
+      .spyOn(journalReversalService, "reverseJournalVoucher")
+      .mockResolvedValue({
+        _id: new mongoose.Types.ObjectId(),
+        voucherNumber: "REV-2026-00001",
+      });
 
     const result = await journalCancellationService.cancelJournalVoucher(
       voucherId,
       companyId,
       workspaceId,
       userId,
-      { session: fakeSession }
+      { session: fakeSession, reason: "Test cancel" }
     );
 
     expect(startSessionSpy).not.toHaveBeenCalled();
     expect(revSpy).toHaveBeenCalledWith(
-      voucherDoc,
-      expect.any(Array),
+      voucherId,
       companyId,
       workspaceId,
-      { session: fakeSession }
+      userId,
+      expect.objectContaining({
+        session: fakeSession,
+        reason: "Test cancel",
+        targetStatus: VOUCHER_STATUS.CANCELLED,
+      })
     );
-    expect(voucherDoc.save).toHaveBeenCalledWith({ session: fakeSession });
     expect(result.status).toBe(VOUCHER_STATUS.CANCELLED);
+    expect(result.reversalVoucherNumber).toBe("REV-2026-00001");
   });
 
-  it("cleanInvoiceAccountingEntries reverses AccountBalance and Ledger before deleting vouchers", async () => {
+  it("cleanInvoiceAccountingEntries reverses AccountBalance and Ledger before soft-cancelling/deleting vouchers", async () => {
     const fakeSession = { id: "inv-session" };
     const invoiceId = new mongoose.Types.ObjectId().toString();
     const jvDoc = {
@@ -147,7 +176,7 @@ describe("Task 1: Core Journal Reversal & Session Safety", () => {
 
     jest.spyOn(GstLedger, "deleteMany").mockResolvedValue({});
     jest.spyOn(CashTransaction, "find").mockReturnValue({ session: jest.fn().mockResolvedValue([]) });
-    jest.spyOn(CashTransaction, "deleteMany").mockResolvedValue({});
+    jest.spyOn(CashTransaction, "updateMany").mockResolvedValue({});
     jest.spyOn(BankTransaction, "find").mockReturnValue({ session: jest.fn().mockResolvedValue([]) });
     jest.spyOn(BankTransaction, "deleteMany").mockResolvedValue({});
     jest.spyOn(JournalVoucher, "find").mockReturnValue({ session: jest.fn().mockResolvedValue([jvDoc]) });

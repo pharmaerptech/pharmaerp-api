@@ -2,24 +2,24 @@ import mongoose from "mongoose";
 import AccountBalance from "../../account-balances/models/accountBalance.model.js";
 import Account from "../../chart-of-accounts/models/account.model.js";
 import Ledger from "../../ledger/models/ledger.model.js";
+import { getISTDayBounds } from "../../../../utils/istDate.js";
+
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
 /**
- * Robust date-range builder that sets full day boundaries (00:00:00.000 to 23:59:59.999 UTC)
+ * Robust IST (Asia/Kolkata) date-range builder so date-only YYYY-MM-DD strings
+ * cover 00:00:00.000 IST to 23:59:59.999 IST without the 05:30 AM UTC shift bug.
  */
 export const buildDateRangeFilter = (startDate, endDate) => {
   if (!startDate && !endDate) return null;
   const dateFilter = {};
   if (startDate) {
-    const s = new Date(startDate);
-    if (!String(startDate).includes("T")) {
-      s.setUTCHours(0, 0, 0, 0);
-    }
-    dateFilter.$gte = s;
+    const raw = String(startDate).trim();
+    dateFilter.$gte = raw.includes("T") ? new Date(raw) : getISTDayBounds(raw).startOfDay;
   }
   if (endDate) {
-    const e = new Date(endDate);
-    e.setUTCHours(23, 59, 59, 999);
-    dateFilter.$lte = e;
+    const raw = String(endDate).trim();
+    dateFilter.$lte = raw.includes("T") ? new Date(raw) : getISTDayBounds(raw).endOfDay;
   }
   return dateFilter;
 };
@@ -426,18 +426,42 @@ const getCashBook = async (workspaceId, companyId, query = {}) => {
     return { entries: [], total: 0, page: 1, limit: 50, cashAccounts: [] };
   }
 
-  const { accountId, startDate, endDate, page, limit, all } = query;
+  const { accountId, branchId, startDate, endDate, page, limit, all } = query;
 
+  // Exclude non-vault clearing/cheque transit accounts from real Cash Book
   const accountFilter = {
     workspaceId,
     accountCategory: "CASH",
+    accountCode: { $nin: ["CHEQ_IN_TRANSIT", "SYS-CASH-IN-TRANSIT", "SYS-COUNTER-CASH"] },
     isDeleted: false,
   };
   if (companyId && mongoose.Types.ObjectId.isValid(companyId)) {
     accountFilter.companyId = companyId;
   }
 
-  if (accountId && mongoose.Types.ObjectId.isValid(accountId)) {
+  // Strict branch isolation when branchId is provided
+  if (branchId && mongoose.Types.ObjectId.isValid(branchId)) {
+    const BranchCash = mongoose.model("BranchCash");
+    const branchCashDocs = await BranchCash.find({
+      ...(companyId && mongoose.Types.ObjectId.isValid(companyId) ? { companyId } : {}),
+      branchId: new mongoose.Types.ObjectId(branchId),
+      isActive: true,
+    })
+      .select("ledgerAccountId")
+      .lean();
+    const validIds = branchCashDocs.map((c) => c.ledgerAccountId).filter(Boolean);
+    if (validIds.length === 0) {
+      return { entries: [], total: 0, page: 1, limit: 50, cashAccounts: [] };
+    }
+    if (accountId && mongoose.Types.ObjectId.isValid(accountId)) {
+      if (!validIds.some((id) => String(id) === String(accountId))) {
+        return { entries: [], total: 0, page: 1, limit: 50, cashAccounts: [] };
+      }
+      accountFilter._id = accountId;
+    } else {
+      accountFilter._id = { $in: validIds };
+    }
+  } else if (accountId && mongoose.Types.ObjectId.isValid(accountId)) {
     accountFilter._id = accountId;
   }
 
@@ -510,6 +534,7 @@ const getBankBook = async (workspaceId, companyId, query = {}) => {
   const accountFilter = {
     workspaceId,
     accountCategory: "BANK",
+    accountCode: { $nin: ["SYS-UPI-CLEARING"] },
     isDeleted: false,
   };
   if (companyId && mongoose.Types.ObjectId.isValid(companyId)) {
@@ -808,20 +833,53 @@ const getBalanceSheet = async (workspaceId, companyId, filters = {}) => {
 
   const accountIds = accounts.map((a) => a._id);
 
-  const balanceQuery = {
-    workspaceId,
-    accountId: { $in: accountIds },
-  };
-  if (companyId && mongoose.Types.ObjectId.isValid(companyId)) {
-    balanceQuery.companyId = companyId;
-  }
-  const balances = await AccountBalance.find(balanceQuery)
-    .select("accountId debitTotal creditTotal balance balanceType")
-    .lean();
+  const asOfTarget = filters.asOfDate || filters.endDate || null;
+  let balanceMap = {};
 
-  const balanceMap = {};
-  for (const b of balances) {
-    balanceMap[b.accountId.toString()] = b;
+  if (asOfTarget) {
+    // Cumulative snapshot as of end-of-day IST for Balance Sheet accounts (matches P&L endDate!)
+    const asOfEnd = String(asOfTarget).includes("T")
+      ? new Date(asOfTarget)
+      : getISTDayBounds(String(asOfTarget).trim()).endOfDay;
+    const aggMatch = {
+      workspaceId: new mongoose.Types.ObjectId(workspaceId),
+      accountId: { $in: accountIds },
+      voucherDate: { $lte: asOfEnd },
+    };
+    if (companyId && mongoose.Types.ObjectId.isValid(companyId)) {
+      aggMatch.companyId = new mongoose.Types.ObjectId(companyId);
+    }
+    const ledgerTotals = await Ledger.aggregate([
+      { $match: aggMatch },
+      {
+        $group: {
+          _id: "$accountId",
+          debitTotal: { $sum: "$debit" },
+          creditTotal: { $sum: "$credit" },
+        },
+      },
+    ]);
+    for (const row of ledgerTotals) {
+      balanceMap[row._id.toString()] = {
+        debitTotal: round2(row.debitTotal),
+        creditTotal: round2(row.creditTotal),
+      };
+    }
+  } else {
+    const balanceQuery = {
+      workspaceId,
+      accountId: { $in: accountIds },
+    };
+    if (companyId && mongoose.Types.ObjectId.isValid(companyId)) {
+      balanceQuery.companyId = companyId;
+    }
+    const balances = await AccountBalance.find(balanceQuery)
+      .select("accountId debitTotal creditTotal balance balanceType")
+      .lean();
+
+    for (const b of balances) {
+      balanceMap[b.accountId.toString()] = b;
+    }
   }
 
   const assets = [];
@@ -837,7 +895,7 @@ const getBalanceSheet = async (workspaceId, companyId, filters = {}) => {
 
     if (account.accountNature === "ASSET") {
       // Assets are debit-nature: debitTotal - creditTotal
-      netAmount = b.debitTotal - b.creditTotal;
+      netAmount = round2(b.debitTotal - b.creditTotal);
       assets.push({
         accountId: account._id,
         accountCode: account.accountCode,
@@ -845,10 +903,10 @@ const getBalanceSheet = async (workspaceId, companyId, filters = {}) => {
         accountCategory: account.accountCategory,
         amount: netAmount,
       });
-      totalAssets += netAmount;
+      totalAssets = round2(totalAssets + netAmount);
     } else if (account.accountNature === "LIABILITY") {
       // Liabilities are credit-nature: creditTotal - debitTotal
-      netAmount = b.creditTotal - b.debitTotal;
+      netAmount = round2(b.creditTotal - b.debitTotal);
       liabilities.push({
         accountId: account._id,
         accountCode: account.accountCode,
@@ -856,10 +914,10 @@ const getBalanceSheet = async (workspaceId, companyId, filters = {}) => {
         accountCategory: account.accountCategory,
         amount: netAmount,
       });
-      totalLiabilitiesAndEquity += netAmount;
+      totalLiabilitiesAndEquity = round2(totalLiabilitiesAndEquity + netAmount);
     } else if (account.accountNature === "EQUITY") {
       // Equity accounts: credit-nature
-      netAmount = b.creditTotal - b.debitTotal;
+      netAmount = round2(b.creditTotal - b.debitTotal);
       equity.push({
         accountId: account._id,
         accountCode: account.accountCode,
@@ -867,14 +925,18 @@ const getBalanceSheet = async (workspaceId, companyId, filters = {}) => {
         accountCategory: account.accountCategory,
         amount: netAmount,
       });
-      totalLiabilitiesAndEquity += netAmount;
+      totalLiabilitiesAndEquity = round2(totalLiabilitiesAndEquity + netAmount);
     }
   }
 
-  // Add Retained Earnings (Net Profit) to Equity side
-  const plResult = await getProfitLoss(workspaceId, companyId, filters);
-  const retainedEarnings = plResult.netProfit;
-  totalLiabilitiesAndEquity += retainedEarnings;
+  // Add Retained Earnings (Net Profit) using the EXACT same cumulative date bound as BS accounts
+  const plResult = await getProfitLoss(
+    workspaceId,
+    companyId,
+    asOfTarget ? { endDate: asOfTarget } : {}
+  );
+  const retainedEarnings = round2(plResult.netProfit || 0);
+  totalLiabilitiesAndEquity = round2(totalLiabilitiesAndEquity + retainedEarnings);
 
   assets.sort((a, b) => a.accountCode.localeCompare(b.accountCode));
   liabilities.sort((a, b) => a.accountCode.localeCompare(b.accountCode));

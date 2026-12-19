@@ -5,6 +5,7 @@ import "../../products/models/workspaceProduct.model.js";
 import "../../../platform/global-catalog/manufacturer-master/models/manufacturerMaster.model.js";
 import "../../../parties/suppliers/models/supplier.model.js";
 import "../../../organization/branches/models/branch.model.js";
+import { getISTParts } from "../../../../utils/istDate.js";
 
 /**
  * Create a new purchase return record
@@ -211,7 +212,7 @@ const updatePurchaseReturn = async (
  */
 const generateNextReturnNo = async (companyId, workspaceId, branchCode = "BR01") => {
   const wId = workspaceId?._id || workspaceId;
-  const year = new Date().getFullYear();
+  const year = getISTParts(new Date()).year;
   const cleanBranch = String(branchCode || "BR01").trim();
   const prefix = `PR-${cleanBranch}-${year}-`;
   const workspaceObjectId = new mongoose.Types.ObjectId(wId);
@@ -250,7 +251,7 @@ const generateNextReturnNo = async (companyId, workspaceId, branchCode = "BR01")
  */
 const generateNextDebitNoteNo = async (companyId, workspaceId, branchCode = "BR01") => {
   const wId = workspaceId?._id || workspaceId;
-  const year = new Date().getFullYear();
+  const year = getISTParts(new Date()).year;
   const cleanBranch = String(branchCode || "BR01").trim();
   const prefix = `DN-${cleanBranch}-${year}-`;
   const workspaceObjectId = new mongoose.Types.ObjectId(wId);
@@ -290,7 +291,7 @@ const generateNextDebitNoteNo = async (companyId, workspaceId, branchCode = "BR0
  */
 const generateNextCreditNoteNo = async (companyId, workspaceId, branchCode = "BR01") => {
   const wId = workspaceId?._id || workspaceId;
-  const year = new Date().getFullYear();
+  const year = getISTParts(new Date()).year;
   const cleanBranch = String(branchCode || "BR01").trim();
   const prefix = `CN-${cleanBranch}-${year}-`;
   const escapedPrefix = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import CashExchange from "../models/cashExchange.model.js";
+import { getISTParts } from "../../../../../../utils/istDate.js";
 
 const POPULATE_CONFIG = [
   { path: "createdBy", select: "name email" },
@@ -118,7 +119,7 @@ const getCashExchanges = async (
 // GENERATE NEXT EXCHANGE NUMBER: EX-YYYY-NNNNN
 // ---------------------------------------------------------------------------
 const getNextExchangeNumber = async (companyId, workspaceId, options = {}) => {
-  const year = new Date().getFullYear();
+  const year = getISTParts(new Date()).year;
   const prefix = `EX-${year}-`;
 
   const last = await CashExchange.findOne({

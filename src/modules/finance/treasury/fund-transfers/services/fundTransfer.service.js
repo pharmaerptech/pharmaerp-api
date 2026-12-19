@@ -16,14 +16,17 @@ import { VOUCHER_TYPE } from "../../../journal-vouchers/constants/voucherType.co
 import voucherNumberService from "../../../journal-vouchers/services/voucherNumber.service.js";
 import journalVoucherRepository from "../../../journal-vouchers/repositories/journalVoucher.repository.js";
 import branchCashRepository from "../../cash-management/branch-cash/repositories/branchCash.repository.js";
+import { validateDenominationArray } from "../../cash-management/branch-cash/utils/denomination.util.js";
 
 /**
- * Resolve the ledger Account ID from either a BankAccount or CashAccount.
+ * Resolve the ledger Account ID from either a BankAccount or CashAccount (strictly tenant-scoped!).
  */
-const resolveLedgerAccountId = async (accountType, accountId, session) => {
+const resolveLedgerAccountId = async (accountType, accountId, companyId, workspaceId, session) => {
   if (accountType === "BANK") {
     const bankAccount = await BankAccount.findOne({
       _id: accountId,
+      companyId,
+      workspaceId,
       isDeleted: false,
       isActive: true,
     }).session(session);
@@ -35,6 +38,8 @@ const resolveLedgerAccountId = async (accountType, accountId, session) => {
   if (accountType === "CASH") {
     const branchCash = await BranchCash.findOne({
       branchId: accountId,
+      companyId,
+      workspaceId,
       isDeleted: false,
       isActive: true,
     }).session(session);
@@ -93,34 +98,45 @@ const createFundTransfer = async (workspaceId, companyId, userId, payload) => {
       );
     }
 
-    // 1b. PRE-FLIGHT: If FROM account is CASH, validate denomination sufficiency before anything
-    if (
-      fromAccountType === "CASH" &&
-      fromDenominations &&
-      fromDenominations.length > 0
-    ) {
-      const processedFrom = fromDenominations.map((d) => ({
-        denomination: d.denomination,
-        quantity: d.quantity || 0,
-        subtotal: d.denomination * (d.quantity || 0),
-      }));
+    // 1b. PRE-FLIGHT: Validate denominations for CASH sides strictly before ledger posting
+    let normalizedFromDenoms = [];
+    let normalizedToDenoms = [];
+    if (fromAccountType === "CASH") {
+      const { denominations: validated } = validateDenominationArray(fromDenominations, {
+        expectedAmount: amount,
+        requireNonEmpty: true,
+        label: "source cash denominations",
+      });
+      normalizedFromDenoms = validated;
       await branchCashRepository.validateSufficientRunningDenominations(
         fromAccountId,
         companyId,
-        processedFrom,
+        normalizedFromDenoms,
         { session },
       );
     }
+    if (toAccountType === "CASH") {
+      const { denominations: validated } = validateDenominationArray(toDenominations, {
+        expectedAmount: amount,
+        requireNonEmpty: true,
+        label: "destination cash denominations",
+      });
+      normalizedToDenoms = validated;
+    }
 
-    // 2. Resolve ledger accounts for both ends
+    // 2. Resolve ledger accounts for both ends (tenant-scoped!)
     const fromLedgerAccountId = await resolveLedgerAccountId(
       fromAccountType,
       fromAccountId,
+      companyId,
+      workspaceId,
       session,
     );
     const toLedgerAccountId = await resolveLedgerAccountId(
       toAccountType,
       toAccountId,
+      companyId,
+      workspaceId,
       session,
     );
 
@@ -213,35 +229,37 @@ const createFundTransfer = async (workspaceId, companyId, userId, payload) => {
       resolvedBranchId = primaryBranchId;
     }
 
-    // If shiftId not explicitly provided, auto-detect the currently open shift for this branch
+    // If shiftId not explicitly provided, auto-detect the currently open shift for this branch (today IST)
     if (!resolvedShiftId && resolvedBranchId) {
       try {
         const { Shift } = await import("../../../../operations/shifts/shift.model.js");
+        const { isShiftForTodayIST } = await import("../../../../operations/shared/sessionDate.js");
         const openShift = await Shift.findOne({
           companyId,
           workspaceId,
           branchId: resolvedBranchId,
           status: "open",
-        }).select("_id").session(session);
-        if (openShift) resolvedShiftId = openShift._id;
+        }).select("_id istDate date").session(session);
+        if (openShift && isShiftForTodayIST(openShift)) resolvedShiftId = openShift._id;
       } catch (shiftErr) {
         // Non-fatal: if shift lookup fails, transfer still saves without shiftId
         console.warn("[FundTransfer] Could not auto-link shift:", shiftErr.message);
       }
     }
 
-    // If businessDayId not explicitly provided, auto-detect open Business Day for this branch
+    // If businessDayId not explicitly provided, auto-detect open Business Day for this branch (today IST)
     let resolvedBusinessDayId = payload.businessDayId || null;
     if (!resolvedBusinessDayId && resolvedBranchId) {
       try {
         const { BusinessDay } = await import("../../../../operations/business-days/businessDay.model.js");
+        const { isBusinessDayForTodayIST } = await import("../../../../operations/shared/sessionDate.js");
         const openDay = await BusinessDay.findOne({
           companyId,
           workspaceId,
           branchId: resolvedBranchId,
           status: "open",
-        }).select("_id").session(session);
-        if (openDay) resolvedBusinessDayId = openDay._id;
+        }).select("_id istDate businessDate").session(session);
+        if (openDay && isBusinessDayForTodayIST(openDay)) resolvedBusinessDayId = openDay._id;
       } catch (bdErr) {
         // Non-fatal: fund transfer proceeds even if Business Day link fails
         console.warn("[FundTransfer] Could not auto-link business day:", bdErr.message);
@@ -263,6 +281,8 @@ const createFundTransfer = async (workspaceId, companyId, userId, payload) => {
       toAccountType,
       toBankAccountId: toAccountType === "BANK" ? toAccountId : null,
       amount,
+      fromDenominations: normalizedFromDenoms,
+      toDenominations: normalizedToDenoms,
       referenceNumber: referenceNumber || null,
       narration: narration || null,
       journalVoucherId: journalVoucher._id,
@@ -272,44 +292,22 @@ const createFundTransfer = async (workspaceId, companyId, userId, payload) => {
       createdBy: userId,
     };
 
-    // 10. Create denomination records for cash sides of the transfer
-    // Returns { id, countNumber, physicalTotal, denominations } so the snapshot
-    const processDenoms = (denoms) => {
-      return (denoms || []).map((d) => ({
-        denomination: d.denomination,
-        quantity: d.quantity || 0,
-        subtotal: d.denomination * (d.quantity || 0),
-      }));
-    };
-
-    if (
-      fromAccountType === "CASH" &&
-      fromDenominations &&
-      fromDenominations.length > 0
-    ) {
-      const processed = processDenoms(fromDenominations);
-      // subtractRunningDenominations recomputes runningTotal from denomination sums
+    if (fromAccountType === "CASH" && normalizedFromDenoms.length > 0) {
       await branchCashRepository.subtractRunningDenominations(
         fromAccountId,
         companyId,
-        processed,
+        normalizedFromDenoms,
         userId,
         { session },
       );
     }
-    if (
-      toAccountType === "CASH" &&
-      toDenominations &&
-      toDenominations.length > 0
-    ) {
-      const processed = processDenoms(toDenominations);
-      // addRunningDenominations recomputes runningTotal from denomination sums
+    if (toAccountType === "CASH" && normalizedToDenoms.length > 0) {
       await branchCashRepository.addRunningDenominations(
         toAccountId,
         companyId,
-        processed,
+        normalizedToDenoms,
         userId,
-        { session },
+        { session, workspaceId },
       );
     }
 
@@ -319,13 +317,15 @@ const createFundTransfer = async (workspaceId, companyId, userId, payload) => {
     );
 
     await session.commitTransaction();
-    session.endSession();
 
     return getFundTransferById(fundTransfer._id, companyId, workspaceId);
   } catch (error) {
-    await session.abortTransaction();
-    session.endSession();
+    if (typeof session.inTransaction === "function" ? session.inTransaction() : true) {
+      await session.abortTransaction();
+    }
     throw error;
+  } finally {
+    session.endSession();
   }
 };
 
@@ -392,7 +392,43 @@ const cancelFundTransfer = async (
       throw new ApiError(400, "Fund Transfer is already cancelled");
     }
 
-    // Reverse the journal voucher if it was posted
+    // Reverse cash denominations if transfer touched BranchCash (strict sufficiency check!)
+    if (fundTransfer.status === FUND_TRANSFER_STATUS.POSTED && fundTransfer.branchId) {
+      if (
+        fundTransfer.toAccountType === "CASH" &&
+        Array.isArray(fundTransfer.toDenominations) &&
+        fundTransfer.toDenominations.length > 0
+      ) {
+        await branchCashRepository.validateSufficientRunningDenominations(
+          fundTransfer.branchId,
+          companyId,
+          fundTransfer.toDenominations,
+          { session },
+        );
+        await branchCashRepository.subtractRunningDenominations(
+          fundTransfer.branchId,
+          companyId,
+          fundTransfer.toDenominations,
+          userId,
+          { session },
+        );
+      }
+      if (
+        fundTransfer.fromAccountType === "CASH" &&
+        Array.isArray(fundTransfer.fromDenominations) &&
+        fundTransfer.fromDenominations.length > 0
+      ) {
+        await branchCashRepository.addRunningDenominations(
+          fundTransfer.branchId,
+          companyId,
+          fundTransfer.fromDenominations,
+          userId,
+          { session, workspaceId },
+        );
+      }
+    }
+
+    // Reverse the journal voucher INSIDE the same transaction
     if (
       fundTransfer.status === FUND_TRANSFER_STATUS.POSTED &&
       fundTransfer.journalVoucherId
@@ -402,6 +438,7 @@ const cancelFundTransfer = async (
         companyId,
         workspaceId,
         userId,
+        { session, reason: payload?.reason || "Fund transfer cancelled" },
       );
     }
 
@@ -412,13 +449,15 @@ const cancelFundTransfer = async (
     await fundTransfer.save({ session });
 
     await session.commitTransaction();
-    session.endSession();
 
     return getFundTransferById(fundTransfer._id, companyId, workspaceId);
   } catch (error) {
-    await session.abortTransaction();
-    session.endSession();
+    if (typeof session.inTransaction === "function" ? session.inTransaction() : true) {
+      await session.abortTransaction();
+    }
     throw error;
+  } finally {
+    session.endSession();
   }
 };
 

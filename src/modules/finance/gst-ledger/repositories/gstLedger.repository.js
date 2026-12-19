@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import GstLedger from "../models/gstLedger.model.js";
 import calculateGstr1Summary, { deduceGstrGroup, isCreditNoteEntry, isValidGstin } from "../utils/gstr1SummaryCalculator.js";
 import { calculateGstr3bSummary } from "../utils/gstr3bSummaryCalculator.js";
+import { getISTDayBounds } from "../../../../utils/istDate.js";
 
 export const buildDateFilter = (startDate, endDate) => {
   if (!startDate && !endDate) return null;
@@ -14,14 +15,7 @@ export const buildDateFilter = (startDate, endDate) => {
       const d = new Date(raw);
       if (!isNaN(d.getTime())) dateCond.$gte = d;
     } else {
-      const dLocal = new Date(raw);
-      dLocal.setHours(0, 0, 0, 0);
-      const dUtc = new Date(`${raw}T00:00:00.000Z`);
-      const minTime = Math.min(
-        isNaN(dLocal.getTime()) ? Infinity : dLocal.getTime(),
-        isNaN(dUtc.getTime()) ? Infinity : dUtc.getTime()
-      );
-      if (minTime !== Infinity) dateCond.$gte = new Date(minTime);
+      dateCond.$gte = getISTDayBounds(raw).startOfDay;
     }
   }
 
@@ -31,14 +25,7 @@ export const buildDateFilter = (startDate, endDate) => {
       const d = new Date(raw);
       if (!isNaN(d.getTime())) dateCond.$lte = d;
     } else {
-      const dLocal = new Date(raw);
-      dLocal.setHours(23, 59, 59, 999);
-      const dUtc = new Date(`${raw}T23:59:59.999Z`);
-      const maxTime = Math.max(
-        isNaN(dLocal.getTime()) ? -Infinity : dLocal.getTime(),
-        isNaN(dUtc.getTime()) ? -Infinity : dUtc.getTime()
-      );
-      if (maxTime !== -Infinity) dateCond.$lte = new Date(maxTime);
+      dateCond.$lte = getISTDayBounds(raw).endOfDay;
     }
   }
 

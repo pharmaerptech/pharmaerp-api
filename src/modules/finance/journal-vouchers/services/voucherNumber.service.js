@@ -1,6 +1,7 @@
 import voucherSequenceRepository from "../repositories/voucherSequence.repository.js";
 import { VOUCHER_PREFIX } from "../constants/voucherNumber.constant.js";
 import { buildVoucherNumber } from "../helpers/buildVoucherNumber.js";
+import { getISTParts } from "../../../../utils/istDate.js";
 
 const generateVoucherNumber = async (
   companyId,
@@ -8,7 +9,7 @@ const generateVoucherNumber = async (
   voucherType,
   options = {}
 ) => {
-  const year = new Date().getFullYear();
+  const year = getISTParts(new Date()).year;
   const prefix = VOUCHER_PREFIX[voucherType] || "VOUCH";
 
   const sequence = await voucherSequenceRepository.getNextSequenceNumber(

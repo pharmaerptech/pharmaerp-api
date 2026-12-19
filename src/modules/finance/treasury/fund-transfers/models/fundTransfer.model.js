@@ -97,6 +97,30 @@ const fundTransferSchema = new mongoose.Schema(
       min: [0.01, "Transfer amount must be greater than zero"],
     },
 
+    fromDenominations: {
+      type: [
+        {
+          _id: false,
+          denomination: { type: Number, required: true, min: 1 },
+          quantity: { type: Number, required: true, min: 0 },
+          subtotal: { type: Number, required: true, min: 0 },
+        },
+      ],
+      default: [],
+    },
+
+    toDenominations: {
+      type: [
+        {
+          _id: false,
+          denomination: { type: Number, required: true, min: 1 },
+          quantity: { type: Number, required: true, min: 0 },
+          subtotal: { type: Number, required: true, min: 0 },
+        },
+      ],
+      default: [],
+    },
+
     referenceNumber: {
       type: String,
       trim: true,

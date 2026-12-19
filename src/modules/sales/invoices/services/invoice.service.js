@@ -45,6 +45,14 @@ import Customer from "../../../parties/customers/models/customer.model.js";
 import creditNoteService from "../../credit-notes/services/creditNote.service.js";
 import { resolveCustomerHistoryScope } from "../../../parties/customers/helpers/customerHistoryScope.js";
 import inventoryAccountingService from "../../../finance/inventory-accounting/inventoryAccounting.service.js";
+import { parseISTTransactionDate } from "../../../../utils/businessDate.js";
+import { getISTFinancialYearCode, getISTParts } from "../../../../utils/istDate.js";
+import {
+  assertActiveTodaySession,
+  isBusinessDayForTodayIST,
+  isShiftForTodayIST,
+  getSessionISTDate,
+} from "../../../operations/shared/sessionGuard.js";
 
 const snapshotInvoiceItemsCost = async (items = [], branchId, workspaceId, session = null) => {
   if (!Array.isArray(items) || items.length === 0) {
@@ -244,34 +252,88 @@ const revertCashTransactionsForInvoice = async (
         );
       }
     }
-    // Delete linked CashTransactions
-    await CashTransaction.deleteMany({ referenceNumber: invoiceNo }, { session });
+    // Strictly scope CashTransaction cleanup by workspace/company/branch (fixes cross-company deletion bug!)
+    const scopedCtFilter = {
+      referenceNumber: invoiceNo,
+      ...(companyId ? { companyId } : {}),
+      ...(branchId ? { branchId } : {}),
+    };
+    const existingForGuard = await CashTransaction.find(scopedCtFilter).session(session);
+    if (existingForGuard.some((ct) => ct.settlementStatus === "SETTLED")) {
+      const err = new ApiError(
+        409,
+        "Cannot revert cash transactions that have already been settled in Business Day Close."
+      );
+      err.code = "CASH_TRANSACTION_ALREADY_SETTLED";
+      throw err;
+    }
+
+    // Soft-cancel linked CashTransactions instead of hard delete for full auditability
+    await CashTransaction.updateMany(
+      scopedCtFilter,
+      {
+        $set: {
+          status: "CANCELLED",
+          cancelledAt: new Date(),
+          cancelledBy: userId,
+          cancellationReason: "Sales invoice cancelled/updated",
+        },
+      },
+      { session }
+    );
   } else {
-    // Default fallback: exactly reverse original note counts
-    const cashTxns = await CashTransaction.find({ referenceNumber: invoiceNo }).session(session);
+    // Default fallback: strictly scoped to company/branch and reverse original note counts
+    const scopedCtFilter = {
+      referenceNumber: invoiceNo,
+      ...(companyId ? { companyId } : {}),
+      ...(branchId ? { branchId } : {}),
+      status: { $ne: "CANCELLED" },
+    };
+    const cashTxns = await CashTransaction.find(scopedCtFilter).session(session);
+    if (cashTxns.some((ct) => ct.settlementStatus === "SETTLED")) {
+      const err = new ApiError(
+        409,
+        "Cannot revert cash transactions that have already been settled in Business Day Close."
+      );
+      err.code = "CASH_TRANSACTION_ALREADY_SETTLED";
+      throw err;
+    }
     for (const ct of cashTxns) {
       const processedDenominations = ct.denominations && ct.denominations.length > 0 ? ct.denominations : [];
       if (processedDenominations.length > 0) {
         const partition = ct.cashPartition || "running";
         const resolvedBranchId = ct.branchId || branchId;
         const ctDirection = ct.direction;
-          
-          if (ctDirection === "CREDIT") {
-            if (partition === "running") {
-              await branchCashRepository.subtractRunningDenominations(resolvedBranchId, companyId, processedDenominations, userId, { session });
-            } else {
-              await branchCashRepository.subtractFrozenDenominations(resolvedBranchId, companyId, processedDenominations, userId, { session });
-            }
+
+        if (ctDirection === "CREDIT") {
+          if (partition === "running") {
+            await branchCashRepository.validateSufficientRunningDenominations(resolvedBranchId, companyId, processedDenominations, { session });
+            await branchCashRepository.subtractRunningDenominations(resolvedBranchId, companyId, processedDenominations, userId, { session });
           } else {
-            if (partition === "running") {
-              await branchCashRepository.addRunningDenominations(resolvedBranchId, companyId, processedDenominations, userId, { session });
-            } else {
-              await branchCashRepository.addFrozenDenominations(resolvedBranchId, companyId, processedDenominations, userId, { session });
-            }
+            await branchCashRepository.validateSufficientFrozenDenominations(resolvedBranchId, companyId, processedDenominations, { session });
+            await branchCashRepository.subtractFrozenDenominations(resolvedBranchId, companyId, processedDenominations, userId, { session });
+          }
+        } else {
+          if (partition === "running") {
+            await branchCashRepository.addRunningDenominations(resolvedBranchId, companyId, processedDenominations, userId, { session });
+          } else {
+            await branchCashRepository.addFrozenDenominations(resolvedBranchId, companyId, processedDenominations, userId, { session });
           }
         }
       }
-    await CashTransaction.deleteMany({ referenceNumber: invoiceNo }, { session });
+    }
+    await CashTransaction.updateMany(
+      scopedCtFilter,
+      {
+        $set: {
+          status: "CANCELLED",
+          cancelledAt: new Date(),
+          cancelledBy: userId,
+          cancellationReason: "Sales invoice cancelled/updated",
+        },
+      },
+      { session }
+    );
   }
 };
 
@@ -1447,16 +1509,9 @@ const recordCustomerSale = async (customerId, saleData, companyId, workspaceId, 
   try {
     _logTime('Validation started');
     
-    // Calculate Financial Year string early for prefix
-    const saleDateObj = saleData.date ? new Date(saleData.date) : new Date();
-    let earlyFyString = "";
-    const month = saleDateObj.getMonth();
-    const year = saleDateObj.getFullYear();
-    if (month >= 3) {
-      earlyFyString = `${year.toString().slice(-2)}${(year + 1).toString().slice(-2)}`;
-    } else {
-      earlyFyString = `${(year - 1).toString().slice(-2)}${year.toString().slice(-2)}`;
-    }
+    // Calculate Financial Year string early for prefix (strictly in IST)
+    const saleDateObj = parseISTTransactionDate(saleData.date);
+    const earlyFyString = getISTFinancialYearCode(saleDateObj);
 
     // Fetch all required reference data concurrently to eliminate sequential network latency
     let [
@@ -1525,8 +1580,8 @@ const recordCustomerSale = async (customerId, saleData, companyId, workspaceId, 
 
   let fyString = earlyFyString;
   if (period && period.startDate && period.endDate) {
-    const startYear = new Date(period.startDate).getFullYear();
-    const endYear = new Date(period.endDate).getFullYear();
+    const startYear = getISTParts(period.startDate).year;
+    const endYear = getISTParts(period.endDate).year;
     fyString = `${startYear.toString().slice(-2)}${endYear.toString().slice(-2)}`;
   }
 
@@ -1580,91 +1635,16 @@ const recordCustomerSale = async (customerId, saleData, companyId, workspaceId, 
 
   // ── BUSINESS DAY & SHIFT GATEKEEPER ENFORCEMENT ───────────────────────────
   // A sale bill CANNOT be created unless there is a resolved branch,
-  // an OPEN Business Day, and an OPEN Shift for this branch. This prevents
-  // stale/bypassed billing if another user or session closed the shift or day.
-  let resolvedShiftId = null;
-  let resolvedBusinessDayId = null;
+  // an OPEN today-IST Business Day, and an OPEN today-IST Shift for this branch.
+  const { businessDay: activeBusinessDay, shift: candidateShift } =
+    await assertActiveTodaySession({
+      branchId: resolvedBranchId,
+      shiftId: saleData.shiftId || null,
+      operationLabel: "create sale bill",
+    });
 
-  if (!resolvedBranchId) {
-    throw new ApiError(
-      400,
-      "Cannot create sale bill. A valid branch with an open Business Day and open Shift is required."
-    );
-  }
-
-  {
-    // 1. Concurrently fetch active Business Day and candidate Shift
-    const [activeBusinessDay, candidateShift] = await Promise.all([
-      BusinessDay.findOne({
-        branchId: resolvedBranchId,
-        status: { $in: ["open", "closing"] },
-      }),
-      saleData.shiftId
-        ? Shift.findById(saleData.shiftId)
-        : Shift.findOne({
-            branchId: resolvedBranchId,
-            status: { $in: ["open", "closing"] },
-          }),
-    ]);
-
-    const isDayClosed = !activeBusinessDay || activeBusinessDay.status === "closed";
-    const isDayClosing = activeBusinessDay && activeBusinessDay.status === "closing";
-    const isShiftClosed = !candidateShift || candidateShift.status === "closed";
-    const isShiftClosing = candidateShift && candidateShift.status === "closing";
-
-    if (isDayClosing) {
-      const err = new ApiError(
-        409,
-        "Cannot create sale bill. Business Day closing has been initiated on another device. Billing is locked."
-      );
-      err.code = "BUSINESS_DAY_CLOSING_IN_PROGRESS";
-      throw err;
-    }
-
-    if (isShiftClosing) {
-      const err = new ApiError(
-        409,
-        "Cannot create sale bill. Shift closing has been initiated on another device. Billing is locked."
-      );
-      err.code = "SHIFT_CLOSING_IN_PROGRESS";
-      throw err;
-    }
-
-    if (isDayClosed && isShiftClosed) {
-      throw new ApiError(
-        400,
-        "Cannot create sale bill. The shift is closed, the business day is closed. Please open a business day and shift before billing."
-      );
-    }
-
-    if (isDayClosed) {
-      throw new ApiError(
-        400,
-        "Cannot create sale bill. The Business Day is closed for this branch. Please open a Business Day before billing."
-      );
-    }
-
-    if (isShiftClosed || candidateShift.status !== "open") {
-      throw new ApiError(
-        400,
-        "Cannot create sale bill. The shift is closed. Please open a new shift before billing."
-      );
-    }
-
-    if (candidateShift.branchId && candidateShift.branchId.toString() !== resolvedBranchId.toString()) {
-      throw new ApiError(400, "Cannot create sale bill. Specified shift does not belong to this branch.");
-    }
-
-    if (candidateShift.businessDayId && candidateShift.businessDayId.toString() !== activeBusinessDay._id.toString()) {
-      throw new ApiError(
-        400,
-        "Cannot create sale bill. Active shift does not belong to the open Business Day."
-      );
-    }
-
-    resolvedBusinessDayId = activeBusinessDay._id;
-    resolvedShiftId = candidateShift._id;
-  }
+  const resolvedBusinessDayId = activeBusinessDay._id;
+  const resolvedShiftId = candidateShift._id;
 
   // Compute credit, advance, and credit note portions
   const grandTotal = Number(saleData.grandTotal || 0);
@@ -1898,7 +1878,7 @@ const recordCustomerSale = async (customerId, saleData, companyId, workspaceId, 
     branchId: resolvedBranchId,
     customerId: customer._id,
     invoiceNo: finalInvoiceNo,
-    date: saleData.date || new Date(),
+    date: saleDateObj,
     financialPeriodId,
     shiftId: resolvedShiftId || null,
     businessDayId: resolvedBusinessDayId || null,
@@ -2087,6 +2067,16 @@ const updateCustomerSale = async (invoiceId, customerId, saleData, companyId, wo
       throw new ApiError(400, "Cannot edit sale bill. The Business Day is closed for this branch.");
     }
 
+    if (!isBusinessDayForTodayIST(openBusinessDay)) {
+      const expiredIst = getSessionISTDate(openBusinessDay, "businessDate");
+      const err = new ApiError(
+        409,
+        `Cannot edit sale bill. Business Day (${expiredIst}) expired at 12:00 AM IST and is on hold until closed.`
+      );
+      err.code = "BUSINESS_DAY_EXPIRED_MIDNIGHT";
+      throw err;
+    }
+
     if (
       existingInvoice.businessDayId &&
       existingInvoice.businessDayId.toString() !== openBusinessDay._id.toString()
@@ -2101,6 +2091,14 @@ const updateCustomerSale = async (invoiceId, customerId, saleData, companyId, wo
       const shift = await Shift.findById(existingInvoice.shiftId).session(session);
       if (!shift || shift.status !== "open") {
         throw new ApiError(403, "Cannot edit an invoice after its shift is closed");
+      }
+      if (!isShiftForTodayIST(shift)) {
+        const err = new ApiError(
+          409,
+          "Cannot edit sale bill. Shift expired at 12:00 AM IST and is on hold until closed."
+        );
+        err.code = "SHIFT_EXPIRED_MIDNIGHT";
+        throw err;
       }
     }
 
@@ -2582,6 +2580,17 @@ const cancelCustomerSale = async (
       }
     }
 
+    // Guardrail: Block cancellation if any sales return exists for this invoice (prevents double refund/stock restore!)
+    if (
+      invoice.isReturned === true ||
+      (Array.isArray(invoice.returnInvoiceIds) && invoice.returnInvoiceIds.length > 0)
+    ) {
+      throw new ApiError(
+        409,
+        "Cannot cancel an invoice that already has sales returns processed against it."
+      );
+    }
+
     // Guardrail: Block cancellation of settled or partially settled credit invoices
     if (
       invoice.creditStatus === "SETTLED" ||
@@ -2615,8 +2624,9 @@ const cancelCustomerSale = async (
       }
     }
 
-    // Revert any advance deduction for this invoice to restore customer's advance balance
+    // Revert any advance deduction for this invoice (company-scoped!)
     const advanceDeductions = await CustomerAdvanceTransaction.find({
+      ...(companyId || invoice.companyId ? { companyId: companyId || invoice.companyId } : {}),
       referenceId: invoice._id,
       type: CUSTOMER_TRANSACTION_TYPE.ADVANCE_SETTLED,
       status: "ACTIVE",
@@ -2650,10 +2660,33 @@ const cancelCustomerSale = async (
       if (shift && shift.status !== "open") {
         throw new ApiError(403, "Cannot cancel an invoice after its shift is closed");
       }
-    } else if (invoice.branchId) {
+      if (shift && !isShiftForTodayIST(shift)) {
+        const err = new ApiError(
+          409,
+          "Cannot cancel an invoice after its shift expired at 12:00 AM IST."
+        );
+        err.code = "SHIFT_EXPIRED_MIDNIGHT";
+        throw err;
+      }
+    }
+    if (invoice.businessDayId) {
+      const { BusinessDay } = await import("../../../operations/business-days/businessDay.model.js");
+      const bd = await BusinessDay.findById(invoice.businessDayId).select("status").session(session);
+      if (bd && bd.status !== "open") {
+        const err = new ApiError(
+          409,
+          bd.status === "closing"
+            ? "Cannot cancel an invoice while Business Day closing is in progress."
+            : "Cannot cancel an invoice after its Business Day is closed."
+        );
+        err.code = bd.status === "closing" ? "BUSINESS_DAY_CLOSING_IN_PROGRESS" : "BUSINESS_DAY_CLOSED";
+        throw err;
+      }
+    }
+    if (!invoice.shiftId && invoice.branchId) {
       // If invoice has no shiftId, check if there is an active open shift at this branch and link it
       const openShift = await Shift.findOne({ branchId: invoice.branchId, status: "open" }).session(session);
-      if (openShift) {
+      if (openShift && isShiftForTodayIST(openShift)) {
         invoice.shiftId = openShift._id;
         shift = openShift;
       }
@@ -2701,15 +2734,8 @@ const cancelCustomerSale = async (
 };
 
 const getNextInvoiceNumber = async (companyId, workspaceId, branchId, date = new Date()) => {
-  const saleDateObj = date ? new Date(date) : new Date();
-  let earlyFyString = "";
-  const month = saleDateObj.getMonth();
-  const year = saleDateObj.getFullYear();
-  if (month >= 3) {
-    earlyFyString = `${year.toString().slice(-2)}${(year + 1).toString().slice(-2)}`;
-  } else {
-    earlyFyString = `${(year - 1).toString().slice(-2)}${year.toString().slice(-2)}`;
-  }
+  const saleDateObj = parseISTTransactionDate(date);
+  let earlyFyString = getISTFinancialYearCode(saleDateObj);
 
   const [activeBranches, periods] = await Promise.all([
     branchRepository.getCompanyBranches(companyId),
@@ -2736,8 +2762,8 @@ const getNextInvoiceNumber = async (companyId, workspaceId, branchId, date = new
   let period = periods.periods && periods.periods[0];
   let fyString = earlyFyString;
   if (period && period.startDate && period.endDate) {
-    const startYear = new Date(period.startDate).getFullYear();
-    const endYear = new Date(period.endDate).getFullYear();
+    const startYear = getISTParts(period.startDate).year;
+    const endYear = getISTParts(period.endDate).year;
     fyString = `${startYear.toString().slice(-2)}${endYear.toString().slice(-2)}`;
   }
 
