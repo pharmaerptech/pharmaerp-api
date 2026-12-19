@@ -4,7 +4,10 @@ import ApiError from "../../../../utils/ApiError.js";
 import supplierRepository from "../repositories/supplier.repository.js";
 import branchRepository from "../../../organization/branches/repositories/branch.repository.js";
 import memberAccessService from "../../../core/access-control/services/memberAccess.service.js";
-import { SUPPLIER_STATUS } from "../constants/supplier.constant.js";
+import {
+  SUPPLIER_STATUS,
+  SUPPLIER_PANEL_STATUS,
+} from "../constants/supplier.constant.js";
 import ledgerService from "../../../finance/ledger/services/ledger.service.js";
 import ledgerRepository from "../../../finance/ledger/repositories/ledger.repository.js";
 import accountBalanceRepository from "../../../finance/account-balances/repositories/accountBalance.repository.js";
@@ -68,8 +71,22 @@ const createSupplier = async (workspaceId, companyId, userId, payload) => {
     openingBalance,
     openingBalanceType,
     notes,
+    isUsingPharmaErp,
+    supplierPanelStatus,
     status,
   } = payload;
+
+  const usingPharmaErp = Boolean(isUsingPharmaErp);
+  if (
+    usingPharmaErp &&
+    supplierPanelStatus &&
+    supplierPanelStatus !== SUPPLIER_PANEL_STATUS.DISABLED_ON_ERP_MIGRATION
+  ) {
+    throw new ApiError(
+      400,
+      "Cannot enable Supplier Panel for a supplier already using PharmaERP software"
+    );
+  }
 
   if (branchId) {
     const branch = await branchRepository.findBranchByIdAndCompany(
@@ -160,6 +177,11 @@ const createSupplier = async (workspaceId, companyId, userId, payload) => {
     openingBalance,
     openingBalanceType,
     notes,
+    isUsingPharmaErp: usingPharmaErp,
+    supplierPanelStatus: usingPharmaErp
+      ? SUPPLIER_PANEL_STATUS.DISABLED_ON_ERP_MIGRATION
+      : supplierPanelStatus || SUPPLIER_PANEL_STATUS.NOT_ENABLED,
+    supplierPanelDisabledAt: usingPharmaErp ? new Date() : null,
     status,
     ledgerAccountId: ledgerAccount._id,
     createdBy: userId,
@@ -456,14 +478,46 @@ const updateSupplier = async (
     "openingBalance",
     "openingBalanceType",
     "notes",
+    "isUsingPharmaErp",
+    "supplierPanelStatus",
     "status",
   ];
+
+  const nextUsingPharmaErp =
+    payload.isUsingPharmaErp !== undefined
+      ? Boolean(payload.isUsingPharmaErp)
+      : Boolean(supplier.isUsingPharmaErp);
+
+  if (
+    nextUsingPharmaErp &&
+    payload.supplierPanelStatus &&
+    payload.supplierPanelStatus !== SUPPLIER_PANEL_STATUS.DISABLED_ON_ERP_MIGRATION
+  ) {
+    throw new ApiError(
+      400,
+      "Cannot enable Supplier Panel for a supplier already using PharmaERP software"
+    );
+  }
 
   allowedFields.forEach((field) => {
     if (payload[field] !== undefined) {
       supplier[field] = payload[field];
     }
   });
+
+  if (nextUsingPharmaErp) {
+    supplier.supplierPanelStatus = SUPPLIER_PANEL_STATUS.DISABLED_ON_ERP_MIGRATION;
+    if (!supplier.supplierPanelDisabledAt) {
+      supplier.supplierPanelDisabledAt = new Date();
+    }
+  } else if (
+    payload.isUsingPharmaErp === false &&
+    payload.supplierPanelStatus === undefined &&
+    supplier.supplierPanelStatus === SUPPLIER_PANEL_STATUS.DISABLED_ON_ERP_MIGRATION
+  ) {
+    supplier.supplierPanelStatus = SUPPLIER_PANEL_STATUS.NOT_ENABLED;
+    supplier.supplierPanelDisabledAt = null;
+  }
 
   await supplierRepository.saveSupplier(supplier);
 

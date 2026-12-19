@@ -17,4 +17,11 @@ export const SUPPLIER_OPENING_BALANCE_TYPE = {
   CR: "cr",
 };
 
+export const SUPPLIER_PANEL_STATUS = {
+  NOT_ENABLED: "not_enabled",
+  ACTIVE: "active",
+  SUSPENDED: "suspended",
+  DISABLED_ON_ERP_MIGRATION: "disabled_on_erp_migration",
+};
+
 export const SUPPLIER_CODE_PREFIX = "SUP";

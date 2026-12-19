@@ -93,6 +93,15 @@ const buildSupplierQuery = (workspaceId, companyId, filters) => {
     query.supplierType = filters.supplierType;
   }
 
+  if (filters.isUsingPharmaErp !== undefined) {
+    query.isUsingPharmaErp =
+      filters.isUsingPharmaErp === true || filters.isUsingPharmaErp === "true";
+  }
+
+  if (filters.supplierPanelStatus) {
+    query.supplierPanelStatus = filters.supplierPanelStatus;
+  }
+
   if (filters.supplierCode) {
     query.supplierCode = { $regex: new RegExp(filters.supplierCode.trim(), "i") };
   }

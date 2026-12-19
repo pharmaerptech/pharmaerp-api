@@ -4,6 +4,7 @@ import {
   SUPPLIER_STATUS,
   SUPPLIER_TYPE,
   SUPPLIER_OPENING_BALANCE_TYPE,
+  SUPPLIER_PANEL_STATUS,
   SUPPLIER_CODE_PREFIX,
 } from "../constants/supplier.constant.js";
 
@@ -191,6 +192,24 @@ const supplierSchema = new mongoose.Schema(
       default: null,
     },
 
+    // Indicates whether this supplier uses PharmaERP software directly.
+    // When true, standalone Supplier Panel services are disabled automatically.
+    isUsingPharmaErp: {
+      type: Boolean,
+      default: false,
+    },
+
+    supplierPanelStatus: {
+      type: String,
+      enum: Object.values(SUPPLIER_PANEL_STATUS),
+      default: SUPPLIER_PANEL_STATUS.NOT_ENABLED,
+    },
+
+    supplierPanelDisabledAt: {
+      type: Date,
+      default: null,
+    },
+
     status: {
       type: String,
       enum: Object.values(SUPPLIER_STATUS),
@@ -246,6 +265,22 @@ const generateSupplierCode = async () => {
 supplierSchema.pre("validate", async function () {
   if (!this.supplierCode) {
     this.supplierCode = await generateSupplierCode();
+  }
+
+  // Enforce Supplier Panel cutoff when supplier uses PharmaERP software.
+  if (this.isUsingPharmaErp) {
+    if (this.supplierPanelStatus !== SUPPLIER_PANEL_STATUS.DISABLED_ON_ERP_MIGRATION) {
+      this.supplierPanelStatus = SUPPLIER_PANEL_STATUS.DISABLED_ON_ERP_MIGRATION;
+    }
+    if (!this.supplierPanelDisabledAt) {
+      this.supplierPanelDisabledAt = new Date();
+    }
+  } else if (
+    this.isModified("isUsingPharmaErp") &&
+    this.supplierPanelStatus === SUPPLIER_PANEL_STATUS.DISABLED_ON_ERP_MIGRATION
+  ) {
+    this.supplierPanelStatus = SUPPLIER_PANEL_STATUS.NOT_ENABLED;
+    this.supplierPanelDisabledAt = null;
   }
 });
 

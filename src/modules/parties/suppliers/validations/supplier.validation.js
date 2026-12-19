@@ -4,6 +4,7 @@ import {
   SUPPLIER_STATUS,
   SUPPLIER_TYPE,
   SUPPLIER_OPENING_BALANCE_TYPE,
+  SUPPLIER_PANEL_STATUS,
 } from "../constants/supplier.constant.js";
 
 const objectId = Joi.string()
@@ -80,6 +81,10 @@ export const createSupplierSchema = Joi.object({
     .valid(...Object.values(SUPPLIER_OPENING_BALANCE_TYPE))
     .optional(),
   notes: Joi.string().trim().max(1000).allow(null, "").optional(),
+  isUsingPharmaErp: Joi.boolean().optional(),
+  supplierPanelStatus: Joi.string()
+    .valid(...Object.values(SUPPLIER_PANEL_STATUS))
+    .optional(),
 });
 
 export const updateSupplierSchema = Joi.object({
@@ -139,6 +144,10 @@ export const updateSupplierSchema = Joi.object({
     .valid(...Object.values(SUPPLIER_OPENING_BALANCE_TYPE))
     .optional(),
   notes: Joi.string().trim().max(1000).allow(null, "").optional(),
+  isUsingPharmaErp: Joi.boolean().optional(),
+  supplierPanelStatus: Joi.string()
+    .valid(...Object.values(SUPPLIER_PANEL_STATUS))
+    .optional(),
   status: Joi.string()
     .valid(...Object.values(SUPPLIER_STATUS))
     .optional(),
@@ -159,6 +168,10 @@ export const getSuppliersQuerySchema = Joi.object({
     .optional(),
   supplierType: Joi.string()
     .valid(...Object.values(SUPPLIER_TYPE))
+    .optional(),
+  isUsingPharmaErp: Joi.boolean().optional(),
+  supplierPanelStatus: Joi.string()
+    .valid(...Object.values(SUPPLIER_PANEL_STATUS))
     .optional(),
   page: Joi.number().integer().min(1).default(1).optional(),
   limit: Joi.number().integer().min(1).max(100).default(20).optional(),
