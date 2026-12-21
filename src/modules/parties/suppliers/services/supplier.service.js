@@ -1,6 +1,10 @@
 import mongoose from "mongoose";
 import crypto from "crypto";
 import ApiError from "../../../../utils/ApiError.js";
+import supplierAuthService from "../../../../apps/supplier/auth/services/supplierAuth.service.js";
+import SupplierConnection from "../../../../apps/supplier/auth/models/supplierConnection.model.js";
+import { SUPPLIER_CONNECTION_STATUS } from "../../../../apps/supplier/auth/constants/supplierAuth.constant.js";
+import SupplierInventoryBatch from "../../../../apps/supplier/inventory/models/supplierInventoryBatch.model.js";
 import supplierRepository from "../repositories/supplier.repository.js";
 import branchRepository from "../../../organization/branches/repositories/branch.repository.js";
 import memberAccessService from "../../../core/access-control/services/memberAccess.service.js";
@@ -524,6 +528,212 @@ const updateSupplier = async (
   return supplier.toSafeObject();
 };
 
+const sendSupplierPanelInvite = async (
+  supplierId,
+  companyId,
+  workspaceId,
+  userId,
+) => {
+  const { supplier } = await findAuthorizedSupplier({
+    supplierId,
+    companyId,
+    workspaceId,
+    userId,
+  });
+
+  if (supplier.isUsingPharmaErp) {
+    throw new ApiError(
+      400,
+      "This supplier already uses PharmaERP software. Supplier Panel services are disabled.",
+    );
+  }
+
+  // Create-or-Connect against ONE global SupplierUser account so multiple ERP
+  // buyers never spawn duplicate supplier panels or overwrite existing passwords.
+  const result = await supplierAuthService.provisionOrConnectSupplier(
+    supplier,
+    userId,
+  );
+
+  let dirty = false;
+  if (
+    !supplier.supplierUserId ||
+    String(supplier.supplierUserId) !== String(result.supplierUserId)
+  ) {
+    supplier.supplierUserId = result.supplierUserId;
+    dirty = true;
+  }
+  if (supplier.supplierPanelStatus !== SUPPLIER_PANEL_STATUS.ACTIVE) {
+    supplier.supplierPanelStatus = SUPPLIER_PANEL_STATUS.ACTIVE;
+    supplier.supplierPanelDisabledAt = null;
+    dirty = true;
+  }
+  if (dirty) {
+    await supplierRepository.saveSupplier(supplier);
+  }
+
+  return {
+    supplierId: supplier._id,
+    ...result,
+    supplierPanelStatus: supplier.supplierPanelStatus,
+  };
+};
+
+const getConnectedSuppliersInventory = async (
+  workspaceId,
+  companyId,
+  { page = 1, limit = 40, search = "", supplierId = "all", manufacturer = "all" } = {},
+) => {
+  const safePage = Math.max(1, Number(page) || 1);
+  const safeLimit = Math.min(100, Math.max(10, Number(limit) || 40));
+
+  const connFilter = {
+    buyerCompanyId: companyId,
+    status: SUPPLIER_CONNECTION_STATUS.ACCEPTED,
+  };
+  if (supplierId && supplierId !== "all" && mongoose.Types.ObjectId.isValid(supplierId)) {
+    connFilter.supplierId = new mongoose.Types.ObjectId(supplierId);
+  }
+
+  const connections = await SupplierConnection.find(connFilter)
+    .populate("supplierId", "businessName supplierCode mobile email gstNumber isUsingPharmaErp")
+    .lean();
+
+  // Only include suppliers who are still on Supplier Panel (not migrated to PharmaERP)
+  const validConnections = connections.filter(
+    (c) => c.supplierId && !c.supplierId.isUsingPharmaErp,
+  );
+
+  const allCompanyConnections = await SupplierConnection.find({
+    buyerCompanyId: companyId,
+    status: SUPPLIER_CONNECTION_STATUS.ACCEPTED,
+  })
+    .populate("supplierId", "businessName supplierCode isUsingPharmaErp")
+    .lean();
+
+  const supplierOptions = allCompanyConnections
+    .filter((c) => c.supplierId && !c.supplierId.isUsingPharmaErp)
+    .map((c) => ({
+      id: String(c.supplierId._id),
+      businessName: c.supplierId.businessName,
+      supplierCode: c.supplierId.supplierCode || "",
+    }));
+
+  const supplierUserIds = Array.from(
+    new Set(validConnections.map((c) => String(c.supplierUserId))),
+  ).map((id) => new mongoose.Types.ObjectId(id));
+
+  if (supplierUserIds.length === 0) {
+    return {
+      items: [],
+      total: 0,
+      page: safePage,
+      limit: safeLimit,
+      hasMore: false,
+      suppliers: supplierOptions,
+      manufacturers: [],
+      stats: {
+        connectedSuppliers: supplierOptions.length,
+        totalBatches: 0,
+        totalUnits: 0,
+        totalValue: 0,
+      },
+    };
+  }
+
+  const userToSupplier = new Map();
+  for (const c of validConnections) {
+    userToSupplier.set(String(c.supplierUserId), {
+      supplierId: String(c.supplierId._id),
+      supplierName: c.supplierId.businessName || "Supplier",
+      supplierCode: c.supplierId.supplierCode || "",
+    });
+  }
+
+  const filter = {
+    supplierUserId: { $in: supplierUserIds },
+  };
+  if (manufacturer && manufacturer !== "all") {
+    filter.manufacturer = manufacturer;
+  }
+  if (search && search.trim()) {
+    const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const regex = new RegExp(escaped, "i");
+    filter.$or = [
+      { productName: regex },
+      { sku: regex },
+      { batchNo: regex },
+      { manufacturer: regex },
+      { hsn: regex },
+    ];
+  }
+
+  const [docs, total, manufacturers, agg] = await Promise.all([
+    SupplierInventoryBatch.find(filter)
+      .sort({ isRecentlyUpdated: -1, updatedAt: -1, _id: -1 })
+      .skip((safePage - 1) * safeLimit)
+      .limit(safeLimit)
+      .lean(),
+    SupplierInventoryBatch.countDocuments(filter),
+    SupplierInventoryBatch.distinct("manufacturer", {
+      supplierUserId: { $in: supplierUserIds },
+    }),
+    SupplierInventoryBatch.aggregate([
+      { $match: filter },
+      {
+        $group: {
+          _id: null,
+          totalBatches: { $sum: 1 },
+          totalUnits: { $sum: "$qty" },
+          totalValue: { $sum: { $multiply: ["$qty", "$ptr"] } },
+        },
+      },
+    ]),
+  ]);
+
+  const statRow = agg[0] || { totalBatches: 0, totalUnits: 0, totalValue: 0 };
+
+  const items = docs.map((d) => {
+    const sup = userToSupplier.get(String(d.supplierUserId)) || {};
+    return {
+      id: String(d._id),
+      supplierId: sup.supplierId || "",
+      supplierName: sup.supplierName || "Supplier",
+      supplierCode: sup.supplierCode || "",
+      sku: d.sku,
+      productName: d.productName,
+      manufacturer: d.manufacturer || "",
+      batchNo: d.batchNo,
+      expiry: d.expiry,
+      hsn: d.hsn || "3004",
+      pack: d.pack || "PCS",
+      mrp: Number(d.mrp) || 0,
+      ptr: Number(d.ptr) || 0,
+      gstPercent: Number(d.gstPercent) || 0,
+      qty: Number(d.qty) || 0,
+      freeQty: Number(d.freeQty) || 0,
+      isRecentlyUpdated: Boolean(d.isRecentlyUpdated),
+      updatedAt: d.updatedAt,
+    };
+  });
+
+  return {
+    items,
+    total,
+    page: safePage,
+    limit: safeLimit,
+    hasMore: safePage * safeLimit < total,
+    suppliers: supplierOptions,
+    manufacturers: manufacturers.filter(Boolean).sort(),
+    stats: {
+      connectedSuppliers: supplierOptions.length,
+      totalBatches: statRow.totalBatches,
+      totalUnits: statRow.totalUnits,
+      totalValue: Math.round((statRow.totalValue + Number.EPSILON) * 100) / 100,
+    },
+  };
+};
+
 const deleteSupplier = async (supplierId, companyId, workspaceId, userId) => {
   const { resolvedCompanyId } = await findAuthorizedSupplier({
     supplierId,
@@ -986,6 +1196,8 @@ export default {
   ensureSupplierLedgerAccount,
   getSupplierPurchases,
   getSupplierPayments,
+  sendSupplierPanelInvite,
+  getConnectedSuppliersInventory,
   previewImport,
   confirmImport,
   previewOutstandingImport,

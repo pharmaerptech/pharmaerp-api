@@ -210,6 +210,13 @@ const supplierSchema = new mongoose.Schema(
       default: null,
     },
 
+    // Reference to the global SupplierUser account when connected to the Supplier Panel.
+    supplierUserId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "SupplierUser",
+      default: null,
+    },
+
     status: {
       type: String,
       enum: Object.values(SUPPLIER_STATUS),

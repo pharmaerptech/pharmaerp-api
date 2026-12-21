@@ -27,6 +27,9 @@ import bankTransactionService from "../../../finance/treasury/bank-management/ba
 import interCompanyService from "../../../inter-company/services/interCompany.service.js";
 import inventoryAccountingService from "../../../finance/inventory-accounting/inventoryAccounting.service.js";
 import { getISTFinancialYearCode, getISTParts } from "../../../../utils/istDate.js";
+import SupplierSaleBill from "../../../../apps/supplier/sale-bills/models/supplierSaleBill.model.js";
+import SupplierUser from "../../../../apps/supplier/auth/models/supplierUser.model.js";
+import PurchaseBill from "../models/purchaseBill.model.js";
 
 const resolveSupplierPaymentCashAccount = async (workspaceId, companyId, branchId = null) => {
   if (branchId) {
@@ -518,30 +521,90 @@ const createPurchaseBill = async (workspaceId, companyId, userId, payload) => {
     originCompanyId: payload.originCompanyId || null,
   });
 
-  if (payload.originSaleInvoiceId) {
-    try {
-      await SalesInvoice.updateOne(
-        {
-          _id: payload.originSaleInvoiceId,
-          destinationCompanyId: new mongoose.Types.ObjectId(companyId),
-          inwardStatus: { $in: ["PENDING", "NONE", null] },
-        },
-        {
-          $set: {
-            inwardStatus: "ACCEPTED",
-            inwardPurchaseBillId: bill._id,
-            inwardPurchaseBillNo: bill.purchaseBillNo,
-            inwardAcceptedAt: new Date(),
-            inwardAcceptedBy: userId || null,
-          },
-        }
-      );
-    } catch (invErr) {
-      console.error("Error updating origin sale invoice inward status:", invErr);
-    }
+  try {
+    await markOriginConsignmentAccepted({
+      companyId,
+      userId,
+      bill,
+      originSaleInvoiceId: payload.originSaleInvoiceId,
+    });
+  } catch (invErr) {
+    console.error("Error updating origin consignment inward status:", invErr);
   }
 
   return bill;
+};
+
+/**
+ * Mark a linked SalesInvoice or SupplierSaleBill as ACCEPTED once a PurchaseBill is saved for it.
+ */
+const markOriginConsignmentAccepted = async ({ companyId, userId, bill, originSaleInvoiceId }) => {
+  if (!bill?._id || !companyId) return;
+  const companyObjId = new mongoose.Types.ObjectId(companyId);
+  const acceptedAt = new Date();
+  const acceptedByObjId =
+    userId && mongoose.Types.ObjectId.isValid(userId)
+      ? new mongoose.Types.ObjectId(userId)
+      : null;
+
+  if (originSaleInvoiceId && mongoose.Types.ObjectId.isValid(originSaleInvoiceId)) {
+    await SalesInvoice.updateOne(
+      {
+        _id: originSaleInvoiceId,
+        destinationCompanyId: companyObjId,
+        inwardStatus: { $in: ["PENDING", "NONE", null] },
+      },
+      {
+        $set: {
+          inwardStatus: "ACCEPTED",
+          inwardPurchaseBillId: bill._id,
+          inwardPurchaseBillNo: bill.purchaseBillNo,
+          inwardAcceptedAt: acceptedAt,
+          inwardAcceptedBy: userId || null,
+        },
+      }
+    );
+  }
+
+  const supUpdateFields = {
+    inwardStatus: "ACCEPTED",
+    linkedPurchaseBillId: bill._id,
+    linkedPurchaseBillNo: bill.purchaseBillNo,
+    inwardAcceptedAt: acceptedAt,
+    inwardAcceptedBy: acceptedByObjId,
+  };
+
+  let supMatched = 0;
+  if (originSaleInvoiceId && mongoose.Types.ObjectId.isValid(originSaleInvoiceId)) {
+    const supRes = await SupplierSaleBill.updateOne(
+      {
+        _id: originSaleInvoiceId,
+        buyerCompanyId: companyObjId,
+        status: "DISPATCHED",
+        inwardStatus: { $in: ["PENDING", "NONE", null] },
+      },
+      { $set: supUpdateFields }
+    );
+    supMatched = supRes?.matchedCount || 0;
+  }
+
+  if (
+    supMatched === 0 &&
+    bill.supplierId &&
+    bill.supplierInvoiceNo &&
+    String(bill.supplierInvoiceNo).trim()
+  ) {
+    await SupplierSaleBill.updateOne(
+      {
+        buyerCompanyId: companyObjId,
+        supplierId: bill.supplierId,
+        billNo: String(bill.supplierInvoiceNo).trim(),
+        status: "DISPATCHED",
+        inwardStatus: { $in: ["PENDING", "NONE", null] },
+      },
+      { $set: supUpdateFields }
+    );
+  }
 };
 
 const updatePurchaseBill = async (billId, workspaceId, companyId, userId, payload) => {
@@ -637,6 +700,17 @@ const updatePurchaseBill = async (billId, workspaceId, companyId, userId, payloa
       gstSlabs: gstSlabs || [],
     }
   );
+
+  try {
+    await markOriginConsignmentAccepted({
+      companyId,
+      userId,
+      bill: updatedBill || existingBill,
+      originSaleInvoiceId: payload.originSaleInvoiceId || existingBill.originSaleInvoiceId,
+    });
+  } catch (invErr) {
+    console.error("Error updating origin consignment inward status on update:", invErr);
+  }
 
   return updatedBill;
 };
@@ -2492,6 +2566,129 @@ const mapSaleItemToPurchaseItem = (it) => {
 };
 
 /**
+ * Reconcile pending SalesInvoices / SupplierSaleBills that already have an active PurchaseBill.
+ */
+const reconcileAcceptedIncomingConsignments = async (destinationObjId) => {
+  try {
+    const [pendingSupBills, pendingInvoices] = await Promise.all([
+      SupplierSaleBill.find({
+        buyerCompanyId: destinationObjId,
+        status: "DISPATCHED",
+        inwardStatus: { $in: ["PENDING", "NONE", null] },
+      })
+        .select("_id supplierId billNo")
+        .lean(),
+      SalesInvoice.find({
+        destinationCompanyId: destinationObjId,
+        companyId: { $ne: destinationObjId },
+        isDeleted: { $ne: true },
+        status: { $ne: "Cancelled" },
+        inwardStatus: { $in: ["PENDING", "NONE", null] },
+      })
+        .select("_id")
+        .lean(),
+    ]);
+
+    const pendingIds = [
+      ...(pendingSupBills || []).map((d) => d._id),
+      ...(pendingInvoices || []).map((d) => d._id),
+    ];
+    if (pendingIds.length === 0) return;
+
+    const orClauses = [{ originSaleInvoiceId: { $in: pendingIds } }];
+    for (const supBill of pendingSupBills || []) {
+      const cleanBillNo = String(supBill.billNo || "").trim();
+      if (supBill.supplierId && cleanBillNo) {
+        orClauses.push({
+          supplierId: supBill.supplierId,
+          supplierInvoiceNo: cleanBillNo,
+        });
+      }
+    }
+
+    const matchingBills = await PurchaseBill.find({
+      companyId: destinationObjId,
+      isDeleted: { $ne: true },
+      $or: orClauses,
+    })
+      .select("_id purchaseBillNo originSaleInvoiceId supplierId supplierInvoiceNo createdAt createdBy")
+      .lean();
+
+    if (!matchingBills || matchingBills.length === 0) return;
+
+    const pbByOriginId = new Map();
+    const pbBySupplierKey = new Map();
+    for (const pb of matchingBills) {
+      if (pb.originSaleInvoiceId) {
+        pbByOriginId.set(String(pb.originSaleInvoiceId), pb);
+      }
+      const cleanInv = String(pb.supplierInvoiceNo || "").trim().toLowerCase();
+      if (pb.supplierId && cleanInv) {
+        pbBySupplierKey.set(`${String(pb.supplierId)}:${cleanInv}`, pb);
+      }
+    }
+
+    const ops = [];
+    for (const supBill of pendingSupBills || []) {
+      const supKey =
+        supBill.supplierId && supBill.billNo
+          ? `${String(supBill.supplierId)}:${String(supBill.billNo).trim().toLowerCase()}`
+          : "";
+      const pb =
+        pbByOriginId.get(String(supBill._id)) ||
+        (supKey ? pbBySupplierKey.get(supKey) : null);
+      if (!pb) continue;
+
+      ops.push(
+        SupplierSaleBill.updateOne(
+          {
+            _id: supBill._id,
+            inwardStatus: { $in: ["PENDING", "NONE", null] },
+          },
+          {
+            $set: {
+              inwardStatus: "ACCEPTED",
+              linkedPurchaseBillId: pb._id,
+              linkedPurchaseBillNo: pb.purchaseBillNo,
+              inwardAcceptedAt: pb.createdAt || new Date(),
+              inwardAcceptedBy: pb.createdBy || null,
+            },
+          }
+        )
+      );
+    }
+
+    for (const inv of pendingInvoices || []) {
+      const pb = pbByOriginId.get(String(inv._id));
+      if (!pb) continue;
+      ops.push(
+        SalesInvoice.updateOne(
+          {
+            _id: inv._id,
+            inwardStatus: { $in: ["PENDING", "NONE", null] },
+          },
+          {
+            $set: {
+              inwardStatus: "ACCEPTED",
+              inwardPurchaseBillId: pb._id,
+              inwardPurchaseBillNo: pb.purchaseBillNo,
+              inwardAcceptedAt: pb.createdAt || new Date(),
+              inwardAcceptedBy: pb.createdBy || null,
+            },
+          }
+        )
+      );
+    }
+
+    if (ops.length > 0) {
+      await Promise.all(ops);
+    }
+  } catch (err) {
+    console.warn("[Incoming Purchases] Reconciliation warning:", err?.message);
+  }
+};
+
+/**
  * Get paginated list of Incoming Inter-Company Purchases (Sales Invoices billed by other PharmaERP companies)
  */
 const getIncomingConsignments = async (workspaceId, companyId, query = {}) => {
@@ -2500,6 +2697,8 @@ const getIncomingConsignments = async (workspaceId, companyId, query = {}) => {
   const skip = (page - 1) * limit;
 
   const destinationObjId = new mongoose.Types.ObjectId(companyId);
+
+  await reconcileAcceptedIncomingConsignments(destinationObjId);
 
   const baseFilter = {
     destinationCompanyId: destinationObjId,
@@ -2554,6 +2753,48 @@ const getIncomingConsignments = async (workspaceId, companyId, query = {}) => {
       .lean(),
     SalesInvoice.countDocuments({
       ...baseFilter,
+      inwardStatus: { $in: ["PENDING", null] },
+    }),
+  ]);
+
+  // Also include dispatched Sale Bills from the Supplier Panel
+  const supBillBaseFilter = {
+    buyerCompanyId: destinationObjId,
+    status: "DISPATCHED",
+  };
+  const supBillFilter = { ...supBillBaseFilter };
+  if (statusParam.toLowerCase() !== "all") {
+    const requested = statusParam
+      .split(",")
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean);
+    if (requested.includes("PENDING")) {
+      supBillFilter.inwardStatus = { $in: [...requested, null] };
+    } else if (requested.length > 0) {
+      supBillFilter.inwardStatus = { $in: requested };
+    }
+  }
+  if (query.search) {
+    const s = String(query.search).trim();
+    const regex = new RegExp(escapeRegex(s), "i");
+    supBillFilter.$or = [
+      { billNo: regex },
+      { poNumber: regex },
+      { "items.productName": regex },
+      { "items.batchNo": regex },
+    ];
+  }
+
+  const [supBills, supBillTotal, supBillPendingCount] = await Promise.all([
+    SupplierSaleBill.find(supBillFilter)
+      .populate("supplierUserId", "businessName gstNumber mobile email address city state")
+      .populate("supplierId", "businessName mobile gstNumber supplierCode")
+      .populate("branchId", "name branchCode address")
+      .sort({ dispatchedAt: -1, createdAt: -1 })
+      .lean(),
+    SupplierSaleBill.countDocuments(supBillFilter),
+    SupplierSaleBill.countDocuments({
+      ...supBillBaseFilter,
       inwardStatus: { $in: ["PENDING", null] },
     }),
   ]);
@@ -2681,13 +2922,109 @@ const getIncomingConsignments = async (workspaceId, companyId, query = {}) => {
     };
   });
 
+  const mappedSupBills = (supBills || []).map((doc) => {
+    const supUser = doc.supplierUserId && typeof doc.supplierUserId === "object" ? doc.supplierUserId : null;
+    const supRec = doc.supplierId && typeof doc.supplierId === "object" ? doc.supplierId : null;
+    const brRec = doc.branchId && typeof doc.branchId === "object" ? doc.branchId : null;
+    const totals = doc.totals || {};
+
+    const items = (doc.items || []).map((it) => {
+      const qty = Math.max(0, Number(it.qty) || 0);
+      const freeQty = Math.max(0, Number(it.freeQty) || 0);
+      const rate = Math.max(0, Number(it.rate) || 0);
+      const disc = Math.min(100, Math.max(0, Number(it.discountPercent ?? it.disc ?? 0)));
+      const gst = Math.max(0, Number(it.gstPercent ?? it.gst ?? 0));
+      const taxable = qty * rate * (1 - disc / 100);
+      const amount = Math.round((taxable * (1 + gst / 100) + Number.EPSILON) * 100) / 100;
+      return {
+        id: `${doc._id}-${it.sku || it.productName || Math.random()}`,
+        productId: null,
+        name: String(it.productName || it.name || "Item").trim(),
+        pack: String(it.pack || "").trim(),
+        batch: String(it.batchNo || it.batch || "DISPATCH").trim(),
+        expiry: String(it.expiry || "").trim(),
+        qty,
+        freeQty,
+        schPct: 0,
+        disc,
+        cRatePct: 0,
+        rateCPercentage: 0,
+        mrp: Math.max(0, Number(it.mrp) || 0),
+        hsn: String(it.hsn || "3004").trim(),
+        gst,
+        rate,
+        amount,
+      };
+    });
+
+    return {
+      _id: doc._id,
+      sourceType: "SUPPLIER_PANEL",
+      invoiceNo: doc.billNo,
+      poNumber: doc.poNumber || "",
+      originCompany: {
+        _id: supUser?._id || doc.supplierUserId,
+        name: supUser?.businessName || supRec?.businessName || "Supplier Panel",
+        legalName: supUser?.businessName || "",
+        gstNumber: supUser?.gstNumber || supRec?.gstNumber || "",
+        mobile: supUser?.mobile || supRec?.mobile || "",
+        address: { addressLine1: supUser?.address || "", city: supUser?.city || "", state: supUser?.state || "" },
+      },
+      originBranch: {
+        _id: brRec?._id || doc.branchId || null,
+        name: brRec?.name || doc.destination?.branchName || "Supplier Panel",
+        branchCode: brRec?.branchCode || doc.destination?.branchCode || "SUP",
+      },
+      supplier: supRec
+        ? {
+            _id: supRec._id,
+            businessName: supRec.businessName,
+            mobile: supRec.mobile || "",
+            gstNumber: supRec.gstNumber || "",
+            supplierCode: supRec.supplierCode || "",
+          }
+        : {
+            _id: null,
+            businessName: supUser?.businessName || "Supplier Panel",
+            mobile: supUser?.mobile || "",
+            gstNumber: supUser?.gstNumber || "",
+          },
+      cartItems: items,
+      date: doc.billDate,
+      subtotal: Number(totals.subtotal || totals.taxableTotal || totals.grandTotal) || 0,
+      discount: Number(totals.totalDiscount) || 0,
+      schemeDiscount: 0,
+      tax: Number(totals.totalGst) || 0,
+      grandTotal: Number(totals.grandTotal) || 0,
+      paidAmount: 0,
+      amountDue: Number(totals.grandTotal) || 0,
+      paymentMode: "CREDIT",
+      paymentStatus: "UNPAID",
+      itemCount: items.length,
+      items,
+      inwardStatus: doc.inwardStatus || "PENDING",
+      inwardPurchaseBillId: doc.linkedPurchaseBillId || null,
+      inwardPurchaseBillNo: doc.linkedPurchaseBillNo || null,
+      inwardAcceptedAt: doc.inwardAcceptedAt || null,
+      inwardRejectedAt: doc.inwardRejectedAt || null,
+      inwardRejectionReason: doc.inwardRejectionReason || null,
+      createdAt: doc.dispatchedAt || doc.createdAt,
+    };
+  });
+
+  const combined = [...mapped, ...mappedSupBills].sort(
+    (a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0),
+  );
+  const combinedTotal = total + supBillTotal;
+  const combinedPending = pendingCount + supBillPendingCount;
+
   return {
-    data: mapped,
-    total,
+    data: combined,
+    total: combinedTotal,
     page,
     limit,
-    totalPages: Math.ceil(total / limit) || 1,
-    pendingCount,
+    totalPages: Math.ceil(combinedTotal / limit) || 1,
+    pendingCount: combinedPending,
   };
 };
 
@@ -2714,7 +3051,138 @@ const acceptIncomingConsignment = async (
   });
 
   if (!invoice) {
-    throw new ApiError(404, "Incoming consignment record not found");
+    // Check if this is a dispatched Sale Bill from the Supplier Panel
+    const supBill = await SupplierSaleBill.findOne({
+      _id: invoiceId,
+      buyerCompanyId: destinationObjId,
+      status: "DISPATCHED",
+    });
+
+    if (!supBill) {
+      throw new ApiError(404, "Incoming consignment record not found");
+    }
+    if (supBill.inwardStatus === "ACCEPTED") {
+      throw new ApiError(
+        400,
+        `This consignment has already been accepted as purchase bill #${supBill.linkedPurchaseBillNo || ""}`
+      );
+    }
+    if (supBill.inwardStatus === "REJECTED") {
+      throw new ApiError(400, "Cannot accept an incoming purchase that has already been rejected");
+    }
+
+    // Reuse an already-created PB if one was linked before this queue integration
+    if (supBill.linkedPurchaseBillId) {
+      const existingPb = await PurchaseBill.findOne({
+        _id: supBill.linkedPurchaseBillId,
+        isDeleted: { $ne: true },
+      });
+      if (existingPb) {
+        supBill.inwardStatus = "ACCEPTED";
+        supBill.inwardAcceptedAt = new Date();
+        supBill.inwardAcceptedBy = new mongoose.Types.ObjectId(userId);
+        await supBill.save();
+        return {
+          success: true,
+          purchaseBill: existingPb,
+          invoiceNo: supBill.billNo,
+        };
+      }
+    }
+
+    let resolvedSupBranchId = supBill.branchId || targetBranchId || options.branchId || null;
+    if (!resolvedSupBranchId) {
+      try {
+        const activeBranches = await branchRepository.getCompanyBranches(destinationCompanyId);
+        if (Array.isArray(activeBranches) && activeBranches.length > 0) {
+          resolvedSupBranchId = activeBranches[0]._id;
+        }
+      } catch {}
+    }
+
+    let supRec = supBill.supplierId
+      ? await Supplier.findOne({ _id: supBill.supplierId, companyId: destinationObjId, isDeleted: false }).lean()
+      : null;
+    if (!supRec) {
+      const supUser = await SupplierUser.findById(supBill.supplierUserId).lean();
+      supRec = await Supplier.create({
+        workspaceId,
+        companyId: destinationCompanyId,
+        branchId: resolvedSupBranchId || null,
+        supplierCode: `SUP-${Date.now().toString().slice(-4)}`,
+        businessName: supUser?.businessName || "Supplier Panel Vendor",
+        mobile: supUser?.mobile || null,
+        email: supUser?.email || null,
+        gstNumber: supUser?.gstNumber || null,
+        creditDays: 30,
+        supplierType: "distributor",
+      });
+    }
+
+    const supTotals = supBill.totals || {};
+    const pbItems = (supBill.items || []).map((it) => {
+      const qty = Math.max(0, Number(it.qty) || 0);
+      const freeQty = Math.max(0, Number(it.freeQty) || 0);
+      const rate = Math.max(0, Number(it.rate) || 0);
+      const disc = Math.min(100, Math.max(0, Number(it.discountPercent ?? it.disc ?? 0)));
+      const gst = Math.max(0, Number(it.gstPercent ?? it.gst ?? 0));
+      const taxable = qty * rate * (1 - disc / 100);
+      return {
+        productId: null,
+        name: String(it.productName || it.name || "Item").trim(),
+        pack: String(it.pack || "").trim(),
+        batch: String(it.batchNo || it.batch || "DISPATCH").trim(),
+        expiry: String(it.expiry || "").trim(),
+        qty,
+        freeQty,
+        schPct: 0,
+        disc,
+        cRatePct: 0,
+        mrp: Math.max(0, Number(it.mrp) || 0),
+        hsn: String(it.hsn || "3004").trim(),
+        gst,
+        rate,
+        amount: Math.round((taxable * (1 + gst / 100) + Number.EPSILON) * 100) / 100,
+      };
+    });
+
+    const billPayload = {
+      supplierId: supRec._id,
+      branchId: resolvedSupBranchId,
+      supplierInvoiceNo: supBill.billNo,
+      invoiceDate: supBill.billDate || new Date().toISOString().slice(0, 10),
+      rateBasis: "PTS",
+      items: pbItems,
+      grossTotal: Number(supTotals.subtotal || supTotals.grandTotal) || 0,
+      schemeDiscount: 0,
+      tradeDiscount: Number(supTotals.totalDiscount) || 0,
+      taxableSubtotal: Number(supTotals.taxableTotal || supTotals.grandTotal) || 0,
+      taxableAfterExtraDisc: Number(supTotals.taxableTotal || supTotals.grandTotal) || 0,
+      totalGst: Number(supTotals.totalGst) || 0,
+      grandTotal: Number(supTotals.grandTotal) || 0,
+      amountPaid: 0,
+      amountDue: Number(supTotals.grandTotal) || 0,
+      paymentMode: "CREDIT",
+      paymentStatus: "UNPAID",
+      status: "DRAFT",
+      isInterCompany: false,
+      originSaleInvoiceId: supBill._id,
+    };
+
+    const createdBill = await createPurchaseBill(workspaceId, destinationCompanyId, userId, billPayload);
+
+    supBill.inwardStatus = "ACCEPTED";
+    supBill.linkedPurchaseBillId = createdBill._id;
+    supBill.linkedPurchaseBillNo = createdBill.purchaseBillNo;
+    supBill.inwardAcceptedAt = new Date();
+    supBill.inwardAcceptedBy = new mongoose.Types.ObjectId(userId);
+    await supBill.save();
+
+    return {
+      success: true,
+      purchaseBill: createdBill,
+      invoiceNo: supBill.billNo,
+    };
   }
 
   if (invoice.status === "Cancelled") {
@@ -2896,6 +3364,26 @@ const rejectIncomingConsignment = async (
   }).lean();
 
   if (!existing) {
+    const supRejected = await SupplierSaleBill.findOneAndUpdate(
+      {
+        _id: invoiceId,
+        buyerCompanyId: destinationObjId,
+        status: "DISPATCHED",
+        inwardStatus: { $in: ["PENDING", null] },
+      },
+      {
+        $set: {
+          inwardStatus: "REJECTED",
+          inwardRejectionReason: reason,
+          inwardRejectedAt: new Date(),
+          inwardRejectedBy: userId ? new mongoose.Types.ObjectId(userId) : null,
+        },
+      },
+      { new: true },
+    );
+    if (supRejected) {
+      return supRejected;
+    }
     throw new ApiError(404, "Incoming purchase record not found");
   }
   if (existing.status === "Cancelled") {

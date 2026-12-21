@@ -3,6 +3,8 @@ import asyncHandler from "../../../../utils/asyncHandler.js";
 import ApiResponse from "../../../../utils/ApiResponse.js";
 import ApiError from "../../../../utils/ApiError.js";
 import purchaseBillService from "../services/purchaseBill.service.js";
+import purchaseOrderService from "../services/purchaseOrder.service.js";
+import requestPoolService from "../services/requestPool.service.js";
 import purchaseBillLegacyImportService from "../services/purchaseBillLegacyImport.service.js";
 import {
   extractTextFromPdfBuffer,
@@ -245,5 +247,154 @@ export const parsePurchaseBillImport = asyncHandler(async (req, res) => {
   return res
     .status(200)
     .json(new ApiResponse(200, "Purchase bill parsed successfully", enriched));
+});
+
+export const getPurchaseOrderSuppliers = asyncHandler(async (req, res) => {
+  const suppliers = await purchaseOrderService.getPurchaseOrderSuppliers(req.companyId);
+  return res
+    .status(200)
+    .json(new ApiResponse(200, "Purchase order suppliers fetched successfully", suppliers));
+});
+
+export const getPurchaseOrders = asyncHandler(async (req, res) => {
+  const result = await purchaseOrderService.listPurchaseOrders(req.companyId, req.query);
+  return res
+    .status(200)
+    .json(new ApiResponse(200, "Purchase orders fetched successfully", result));
+});
+
+export const createPurchaseOrder = asyncHandler(async (req, res) => {
+  const branchId = req.body.branchId || req.headers["x-branch-id"] || null;
+  const order = await purchaseOrderService.createPurchaseOrder(
+    {
+      workspaceId: req.workspaceId,
+      companyId: req.companyId,
+      branchId,
+      userId: req.user._id,
+    },
+    req.body
+  );
+
+  return res
+    .status(201)
+    .json(new ApiResponse(201, "Draft purchase order created successfully", order));
+});
+
+export const updatePurchaseOrder = asyncHandler(async (req, res) => {
+  const order = await purchaseOrderService.updatePurchaseOrder(
+    req.companyId,
+    req.params.orderId,
+    req.body
+  );
+
+  return res
+    .status(200)
+    .json(new ApiResponse(200, "Draft purchase order updated successfully", order));
+});
+
+export const sendPurchaseOrder = asyncHandler(async (req, res) => {
+  const order = await purchaseOrderService.sendPurchaseOrder(
+    req.companyId,
+    req.params.orderId
+  );
+
+  return res
+    .status(200)
+    .json(new ApiResponse(200, "Purchase order sent to supplier successfully", order));
+});
+
+export const cancelPurchaseOrder = asyncHandler(async (req, res) => {
+  const order = await purchaseOrderService.cancelPurchaseOrder(
+    req.companyId,
+    req.params.orderId
+  );
+
+  return res
+    .status(200)
+    .json(new ApiResponse(200, "Purchase order cancelled successfully", order));
+});
+
+export const getRequestPool = asyncHandler(async (req, res) => {
+  const result = await requestPoolService.listRequestPool(req.companyId, req.query);
+  return res
+    .status(200)
+    .json(new ApiResponse(200, "Request pool fetched successfully", result));
+});
+
+export const createRequestPoolItem = asyncHandler(async (req, res) => {
+  const branchId = req.body.branchId || req.headers["x-branch-id"] || null;
+  const item = await requestPoolService.createRequestPoolItem(
+    {
+      workspaceId: req.workspaceId,
+      companyId: req.companyId,
+      branchId,
+      userId: req.user._id,
+    },
+    req.body
+  );
+  return res
+    .status(201)
+    .json(new ApiResponse(201, "Added to request pool", item));
+});
+
+export const updateRequestPoolItem = asyncHandler(async (req, res) => {
+  const item = await requestPoolService.updateRequestPoolItem(
+    req.companyId,
+    req.params.requestId,
+    req.body
+  );
+  return res
+    .status(200)
+    .json(new ApiResponse(200, "Request pool item updated", item));
+});
+
+export const deleteRequestPoolItem = asyncHandler(async (req, res) => {
+  const result = await requestPoolService.deleteRequestPoolItem(
+    req.companyId,
+    req.params.requestId
+  );
+  return res
+    .status(200)
+    .json(new ApiResponse(200, "Request pool item removed", result));
+});
+
+export const importLowStockToPool = asyncHandler(async (req, res) => {
+  const branchId = req.body?.branchId || req.headers["x-branch-id"] || null;
+  const result = await requestPoolService.importLowStockToPool(
+    {
+      workspaceId: req.workspaceId,
+      companyId: req.companyId,
+      branchId,
+      userId: req.user._id,
+    },
+    req.body || {}
+  );
+  return res
+    .status(200)
+    .json(new ApiResponse(200, "Low stock items imported to request pool", result));
+});
+
+export const convertRequestPoolToPOs = asyncHandler(async (req, res) => {
+  const branchId = req.body.branchId || req.headers["x-branch-id"] || null;
+  const result = await requestPoolService.convertPoolToPurchaseOrders(
+    {
+      workspaceId: req.workspaceId,
+      companyId: req.companyId,
+      branchId,
+      userId: req.user._id,
+    },
+    req.body
+  );
+  return res
+    .status(201)
+    .json(
+      new ApiResponse(
+        201,
+        result.sentImmediately
+          ? "Purchase orders created & sent to Supplier Panel"
+          : "Draft purchase orders created",
+        result
+      )
+    );
 });
 

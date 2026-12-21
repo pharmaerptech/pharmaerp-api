@@ -17,6 +17,8 @@ import {
   getSupplierOutstanding,
   getSupplierPurchases,
   getSupplierPayments,
+  sendSupplierPanelInvite,
+  getConnectedSuppliersInventory,
   previewImport,
   confirmImport,
 } from "../controllers/supplier.controller.js";
@@ -49,6 +51,9 @@ import uploadFile from "../../../../middlewares/upload.middleware.js";
 // Import APIs
 router.post("/import/preview", uploadFile.single("file"), previewImport);
 router.post("/import/confirm", confirmImport);
+
+// Connected Supplier Panel live stock catalog (must come before /:supplierId)
+router.get("/panel-inventory", getConnectedSuppliersInventory);
 
 // CRUD
 router.post("/", validate(createSupplierSchema), createSupplier);
@@ -97,6 +102,12 @@ router.get(
   "/:supplierId/payments",
   validate(supplierIdParamSchema, "params"),
   getSupplierPayments,
+);
+
+router.post(
+  "/:supplierId/send-panel-invite",
+  validate(supplierIdParamSchema, "params"),
+  sendSupplierPanelInvite,
 );
 
 export default router;

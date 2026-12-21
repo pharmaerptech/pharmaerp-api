@@ -36,6 +36,10 @@ const authMiddleware = asyncHandler(async (req, res, next) => {
     throw new ApiError(401, "Invalid or expired token");
   }
 
+  if (decoded?.appScope && decoded.appScope !== "erp") {
+    throw new ApiError(403, "Token is not authorized for ERP routes");
+  }
+
   if (!decoded?.userId) {
     throw new ApiError(401, "Invalid token payload");
   }

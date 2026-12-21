@@ -126,6 +126,52 @@ export const getSupplierPayments = asyncHandler(async (req, res) => {
     .json(new ApiResponse(200, "Supplier payments fetched successfully", payments));
 });
 
+export const sendSupplierPanelInvite = asyncHandler(async (req, res) => {
+  const result = await supplierService.sendSupplierPanelInvite(
+    req.params.supplierId,
+    req.companyId,
+    req.workspaceId,
+    req.user._id
+  );
+
+  const messageMap = {
+    CREATED: "New Supplier Panel account created (demo mode — email not sent)",
+    CONNECTION_REQUESTED:
+      "Supplier already has a panel account — connection request sent",
+    PENDING_ALREADY_SENT:
+      "Connection request already sent — awaiting supplier approval",
+    ALREADY_CONNECTED: "Supplier is already connected to your ERP",
+  };
+
+  return res
+    .status(200)
+    .json(
+      new ApiResponse(
+        200,
+        messageMap[result.action] || "Supplier Panel invite processed",
+        result
+      )
+    );
+});
+
+export const getConnectedSuppliersInventory = asyncHandler(async (req, res) => {
+  const result = await supplierService.getConnectedSuppliersInventory(
+    req.workspaceId,
+    req.companyId,
+    req.query
+  );
+
+  return res
+    .status(200)
+    .json(
+      new ApiResponse(
+        200,
+        "Connected supplier inventory fetched successfully",
+        result
+      )
+    );
+});
+
 export const previewImport = asyncHandler(async (req, res) => {
   if (!req.file) {
     return res.status(400).json(new ApiResponse(400, "Excel file is required"));

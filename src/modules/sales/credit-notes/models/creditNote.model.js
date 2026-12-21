@@ -278,6 +278,14 @@ const creditNoteSchema = new mongoose.Schema(
       default: null,
       trim: true,
     },
+    inventoryFilled: {
+      type: Boolean,
+      default: false,
+    },
+    inventoryFilledAt: {
+      type: Date,
+      default: null,
+    },
     cancelledAt: {
       type: Date,
       default: null,

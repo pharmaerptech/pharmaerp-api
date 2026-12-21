@@ -22,6 +22,12 @@ const env = {
     .map((u) => u.trim())
     .filter(Boolean),
 
+  SUPPLIER_PANEL_URL: (
+    process.env.SUPPLIER_PANEL_URL || "http://localhost:5174"
+  )
+    .trim()
+    .replace(/\/+$/, ""),
+
   // database
   DB_URI: process.env.DB_URI || "",
 
@@ -34,6 +40,12 @@ const env = {
   PLATFORM_JWT_SECRET: process.env.PLATFORM_JWT_SECRET || "",
 
   PLATFORM_JWT_EXPIRES_IN: process.env.PLATFORM_JWT_EXPIRES_IN || "7d",
+
+  // supplier panel auth
+  SUPPLIER_JWT_SECRET:
+    process.env.SUPPLIER_JWT_SECRET || process.env.JWT_SECRET || "",
+
+  SUPPLIER_JWT_EXPIRES_IN: process.env.SUPPLIER_JWT_EXPIRES_IN || "7d",
 
   // cors
   CORS_ORIGIN: process.env.CORS_ORIGIN || "http://localhost:5173",
