@@ -13,6 +13,7 @@ import {
   updatePurchaseBill,
   getPurchaseBills,
   getPurchaseBillById,
+  getPurchaseBillTransferRequests,
   ingestPurchaseBill,
   getPurchaseHistory,
   payPurchaseBill,
@@ -34,6 +35,8 @@ import {
   deleteRequestPoolItem,
   importLowStockToPool,
   convertRequestPoolToPOs,
+  previewRequestPoolTransfer,
+  convertRequestPoolToTransferOrders,
 } from "../controllers/purchaseBill.controller.js";
 import multer from "multer";
 
@@ -54,6 +57,8 @@ import {
   createRequestPoolItemSchema,
   updateRequestPoolItemSchema,
   convertRequestPoolSchema,
+  previewRequestPoolTransferSchema,
+  convertRequestPoolTransferSchema,
 } from "../validations/purchaseBill.validation.js";
 
 const router = Router();
@@ -157,6 +162,17 @@ router.post(
   validate(convertRequestPoolSchema),
   convertRequestPoolToPOs
 );
+router.post(
+  "/request-pool/preview-transfer",
+  validate(previewRequestPoolTransferSchema),
+  previewRequestPoolTransfer
+);
+router.post(
+  "/request-pool/convert-to-transfer",
+  permissionMiddleware(PERMISSIONS.TRANSFER_ORDER_CREATE),
+  validate(convertRequestPoolTransferSchema),
+  convertRequestPoolToTransferOrders
+);
 router.patch(
   "/request-pool/:requestId",
   validate(requestPoolIdParamSchema, "params"),
@@ -181,6 +197,13 @@ router.get(
 router.get(
   "/purchase-history/:productId",
   getPurchaseHistory
+);
+
+// Get linked Request Pool items ready for branch transfer for a purchase bill
+router.get(
+  "/:billId/transfer-requests",
+  validate(purchaseBillIdParamSchema, "params"),
+  getPurchaseBillTransferRequests
 );
 
 // Ingest stock from purchase bill

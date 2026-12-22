@@ -49,7 +49,7 @@ const purchaseRequestPoolSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ["OPEN", "PO_DRAFTED", "SENT", "CANCELLED"],
+      enum: ["OPEN", "PO_DRAFTED", "SENT", "TRANSFER_CREATED", "CANCELLED"],
       default: "OPEN",
       index: true,
     },
@@ -59,6 +59,17 @@ const purchaseRequestPoolSchema = new mongoose.Schema(
       default: null,
     },
     poNumber: { type: String, trim: true, default: "" },
+    transferOrderId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "TransferOrder",
+      default: null,
+    },
+    transferNo: { type: String, trim: true, default: "" },
+    transferSourceBranchId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Branch",
+      default: null,
+    },
     notes: { type: String, trim: true, default: "" },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,

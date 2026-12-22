@@ -88,7 +88,7 @@ const transferOrderSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ["PENDING", "IN_TRANSIT", "COMPLETED", "CANCELLED"],
+      enum: ["DRAFT", "PENDING", "IN_TRANSIT", "COMPLETED", "CANCELLED"],
       default: "IN_TRANSIT",
       index: true,
     },

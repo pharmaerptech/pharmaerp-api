@@ -138,7 +138,11 @@ export const createTransferOrder = async (
     remarks,
     transferType = "STANDARD",
     packingDetails,
+    status: requestedStatus,
   } = data;
+
+  const targetStatus = requestedStatus === "DRAFT" ? "DRAFT" : "IN_TRANSIT";
+  const isDraft = targetStatus === "DRAFT";
 
   if (!items || items.length === 0) {
     throw new ApiError(400, "Items cannot be empty");
@@ -224,47 +228,51 @@ export const createTransferOrder = async (
 
         if (availScrap >= item.transferQty) {
           sourceBin = "SCRAP";
-          batch.scrapQty = Math.max(0, availScrap - item.transferQty);
+          if (!isDraft) {
+            batch.scrapQty = Math.max(0, availScrap - item.transferQty);
 
-          if (resolvedScrapType === "BROKEN" || Number(batch.brokenQty || 0) > 0) {
-            batch.brokenQty = Math.max(0, Number(batch.brokenQty || 0) - item.transferQty);
-          } else {
-            batch.expiredQty = Math.max(0, Number(batch.expiredQty || 0) - item.transferQty);
-          }
-          await batch.save({ session });
+            if (resolvedScrapType === "BROKEN" || Number(batch.brokenQty || 0) > 0) {
+              batch.brokenQty = Math.max(0, Number(batch.brokenQty || 0) - item.transferQty);
+            } else {
+              batch.expiredQty = Math.max(0, Number(batch.expiredQty || 0) - item.transferQty);
+            }
+            await batch.save({ session });
 
-          const sourceFacility = await ProductFacility.findOne({
-            workspaceId,
-            facility_id: sourceBranchId,
-            product_id: item.product,
-          }).session(session);
+            const sourceFacility = await ProductFacility.findOne({
+              workspaceId,
+              facility_id: sourceBranchId,
+              product_id: item.product,
+            }).session(session);
 
-          if (sourceFacility) {
-            sourceFacility.scrapQty = Math.max(0, Number(sourceFacility.scrapQty || 0) - item.transferQty);
-            await sourceFacility.save({ session });
+            if (sourceFacility) {
+              sourceFacility.scrapQty = Math.max(0, Number(sourceFacility.scrapQty || 0) - item.transferQty);
+              await sourceFacility.save({ session });
+            }
           }
         } else if (availShelf >= item.transferQty) {
           // Shelf-expired batch being transferred as scrap
           sourceBin = "SELLABLE";
-          batch.batchQty -= item.transferQty;
-          await batch.save({ session });
+          if (!isDraft) {
+            batch.batchQty -= item.transferQty;
+            await batch.save({ session });
 
-          const sourceFacility = await ProductFacility.findOne({
-            workspaceId,
-            facility_id: sourceBranchId,
-            product_id: item.product,
-          }).session(session);
+            const sourceFacility = await ProductFacility.findOne({
+              workspaceId,
+              facility_id: sourceBranchId,
+              product_id: item.product,
+            }).session(session);
 
-          if (sourceFacility) {
-            sourceFacility.total_qty_available = Math.max(
-              0,
-              Number(sourceFacility.total_qty_available || 0) - item.transferQty
-            );
-            sourceFacility.qoh = Math.max(
-              0,
-              Number(sourceFacility.qoh || 0) - item.transferQty
-            );
-            await sourceFacility.save({ session });
+            if (sourceFacility) {
+              sourceFacility.total_qty_available = Math.max(
+                0,
+                Number(sourceFacility.total_qty_available || 0) - item.transferQty
+              );
+              sourceFacility.qoh = Math.max(
+                0,
+                Number(sourceFacility.qoh || 0) - item.transferQty
+              );
+              await sourceFacility.save({ session });
+            }
           }
         } else {
           throw new ApiError(
@@ -282,21 +290,23 @@ export const createTransferOrder = async (
           throw new ApiError(400, `Insufficient quantity in batch ${item.batchNo}`);
         }
 
-        // Deduct from source batch
-        batch.batchQty -= item.transferQty;
-        await batch.save({ session });
+        if (!isDraft) {
+          // Deduct from source batch
+          batch.batchQty -= item.transferQty;
+          await batch.save({ session });
 
-        // Deduct from source product facility
-        const sourceFacility = await ProductFacility.findOne({
-          workspaceId,
-          facility_id: sourceBranchId,
-          product_id: item.product,
-        }).session(session);
+          // Deduct from source product facility
+          const sourceFacility = await ProductFacility.findOne({
+            workspaceId,
+            facility_id: sourceBranchId,
+            product_id: item.product,
+          }).session(session);
 
-        if (sourceFacility) {
-          sourceFacility.total_qty_available -= item.transferQty;
-          sourceFacility.qoh -= item.transferQty;
-          await sourceFacility.save({ session });
+          if (sourceFacility) {
+            sourceFacility.total_qty_available -= item.transferQty;
+            sourceFacility.qoh -= item.transferQty;
+            await sourceFacility.save({ session });
+          }
         }
       }
 
@@ -324,7 +334,7 @@ export const createTransferOrder = async (
       sourceBranchId,
       destinationBranchId,
       transferType: isScrapOrder ? "SCRAP" : "STANDARD",
-      status: "IN_TRANSIT",
+      status: targetStatus,
       items: preparedItems,
       remarks,
       ...(normalizedPacking ? { packingDetails: normalizedPacking } : {}),
@@ -553,7 +563,11 @@ export const cancelTransferOrder = async (
       throw new ApiError(400, "Transfer order is already cancelled");
     }
 
-    if (transferOrder.status !== "IN_TRANSIT" && transferOrder.status !== "PENDING") {
+    if (
+      transferOrder.status !== "DRAFT" &&
+      transferOrder.status !== "IN_TRANSIT" &&
+      transferOrder.status !== "PENDING"
+    ) {
       throw new ApiError(
         400,
         `Cannot cancel transfer order with status ${transferOrder.status}`
@@ -562,8 +576,9 @@ export const cancelTransferOrder = async (
 
     const isScrapOrder = transferOrder.transferType === "SCRAP";
 
-    // Restore stock to source branch batches and product facility
-    for (const item of transferOrder.items) {
+    // Restore stock only if order had already deducted stock (not DRAFT)
+    if (transferOrder.status !== "DRAFT") {
+      for (const item of transferOrder.items) {
       const sourceBatch = await Batch.findOne({
         _id: item.batch,
         workspaceId,
@@ -640,6 +655,7 @@ export const cancelTransferOrder = async (
         }
       }
     }
+    }
 
     transferOrder.status = "CANCELLED";
     transferOrder.cancelledBy = user._id;
@@ -653,8 +669,8 @@ export const cancelTransferOrder = async (
     session.endSession();
 
     return await TransferOrder.findById(transferOrder._id)
-      .populate("sourceBranchId", "name branchCode type")
-      .populate("destinationBranchId", "name branchCode type")
+      .populate("sourceBranchId", "name branchCode type address phones")
+      .populate("destinationBranchId", "name branchCode type address phones")
       .populate("createdBy", "name")
       .populate("receivedBy", "name")
       .populate({ path: "cancelledBy", select: "name", strictPopulate: false })
@@ -673,7 +689,7 @@ export const updateTransferOrder = async (
   data,
   user
 ) => {
-  const { destinationBranchId, items, remarks, packingDetails } = data;
+  const { destinationBranchId, items, remarks, packingDetails, status: requestedStatus } = data;
 
   const session = await mongoose.startSession();
   session.startTransaction();
@@ -696,6 +712,9 @@ export const updateTransferOrder = async (
       throw new ApiError(400, "Cannot edit a cancelled transfer order");
     }
 
+    const wasDraft = transferOrder.status === "DRAFT";
+    const isDispatchingDraft = wasDraft && requestedStatus === "IN_TRANSIT";
+
     if (destinationBranchId) {
       if (String(destinationBranchId) === String(transferOrder.sourceBranchId)) {
         throw new ApiError(
@@ -717,9 +736,13 @@ export const updateTransferOrder = async (
       }
     }
 
-    // If items are being modified, restore old stock first and then deduct new stock
-    if (items && Array.isArray(items) && items.length > 0) {
-      // 1. Restore previous quantities to source branch
+    const nextItems =
+      items && Array.isArray(items) && items.length > 0 ? items : null;
+    const itemsToValidateOrDeduct =
+      nextItems || (isDispatchingDraft ? transferOrder.items : null);
+
+    // If an already-active order's items are modified, restore old quantities first
+    if (!wasDraft && nextItems) {
       for (const oldItem of transferOrder.items) {
         const sourceBatch = await Batch.findOne({
           _id: oldItem.batch,
@@ -744,9 +767,13 @@ export const updateTransferOrder = async (
           await sourceFacility.save({ session });
         }
       }
+    }
 
-      // 2. Validate and deduct new items
-      for (const newItem of items) {
+    // Validate (and deduct when non-draft or dispatching draft) items
+    if (itemsToValidateOrDeduct && itemsToValidateOrDeduct.length > 0) {
+      const shouldDeduct = !wasDraft || isDispatchingDraft;
+
+      for (const newItem of itemsToValidateOrDeduct) {
         const batch = await Batch.findOne({
           _id: newItem.batch,
           workspaceId,
@@ -767,26 +794,34 @@ export const updateTransferOrder = async (
           );
         }
 
-        batch.batchQty -= newItem.transferQty;
-        await batch.save({ session });
+        if (shouldDeduct) {
+          batch.batchQty -= newItem.transferQty;
+          await batch.save({ session });
 
-        const sourceFacility = await ProductFacility.findOne({
-          workspaceId,
-          facility_id: transferOrder.sourceBranchId,
-          product_id: newItem.product,
-        }).session(session);
+          const sourceFacility = await ProductFacility.findOne({
+            workspaceId,
+            facility_id: transferOrder.sourceBranchId,
+            product_id: newItem.product,
+          }).session(session);
 
-        if (sourceFacility) {
-          sourceFacility.total_qty_available = Math.max(
-            0,
-            sourceFacility.total_qty_available - newItem.transferQty
-          );
-          sourceFacility.qoh = Math.max(0, sourceFacility.qoh - newItem.transferQty);
-          await sourceFacility.save({ session });
+          if (sourceFacility) {
+            sourceFacility.total_qty_available = Math.max(
+              0,
+              sourceFacility.total_qty_available - newItem.transferQty
+            );
+            sourceFacility.qoh = Math.max(0, sourceFacility.qoh - newItem.transferQty);
+            await sourceFacility.save({ session });
+          }
         }
       }
 
-      transferOrder.items = items;
+      if (nextItems) {
+        transferOrder.items = nextItems;
+      }
+    }
+
+    if (isDispatchingDraft) {
+      transferOrder.status = "IN_TRANSIT";
     }
 
     await transferOrder.save({ session });
@@ -794,8 +829,8 @@ export const updateTransferOrder = async (
     session.endSession();
 
     return await TransferOrder.findById(transferOrder._id)
-      .populate("sourceBranchId", "name branchCode type")
-      .populate("destinationBranchId", "name branchCode type")
+      .populate("sourceBranchId", "name branchCode type address phones")
+      .populate("destinationBranchId", "name branchCode type address phones")
       .populate("createdBy", "name")
       .populate("receivedBy", "name")
       .populate({ path: "cancelledBy", select: "name", strictPopulate: false })
@@ -864,8 +899,8 @@ export const getTransferOrders = async (
 
   const total = await TransferOrder.countDocuments(query);
   const transferOrders = await TransferOrder.find(query)
-    .populate("sourceBranchId", "name branchCode type")
-    .populate("destinationBranchId", "name branchCode type")
+    .populate("sourceBranchId", "name branchCode type address phones")
+    .populate("destinationBranchId", "name branchCode type address phones")
     .populate("createdBy", "name")
     .populate("receivedBy", "name")
     .populate({ path: "cancelledBy", select: "name", strictPopulate: false })
@@ -882,8 +917,8 @@ export const getTransferOrderById = async (workspaceId, transferOrderId) => {
     _id: transferOrderId,
     workspaceId,
   })
-    .populate("sourceBranchId", "name branchCode type")
-    .populate("destinationBranchId", "name branchCode type")
+    .populate("sourceBranchId", "name branchCode type address phones")
+    .populate("destinationBranchId", "name branchCode type address phones")
     .populate("createdBy", "name")
     .populate("receivedBy", "name")
     .populate({ path: "cancelledBy", select: "name", strictPopulate: false })

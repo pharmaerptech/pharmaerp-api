@@ -182,7 +182,7 @@ export const getRequestPoolQuerySchema = Joi.object({
   source: Joi.string().trim().valid("all", "ALL", "MANUAL", "LOW_STOCK", "POS").optional(),
   status: Joi.string()
     .trim()
-    .valid("all", "ALL", "OPEN", "PO_DRAFTED", "SENT", "CANCELLED")
+    .valid("all", "ALL", "OPEN", "PO_DRAFTED", "SENT", "TRANSFER_CREATED", "CANCELLED")
     .optional(),
 });
 
@@ -218,4 +218,20 @@ export const convertRequestPoolSchema = Joi.object({
   sendImmediately: Joi.boolean().default(true),
   expectedDelivery: Joi.string().trim().max(30).allow("").optional(),
   notes: Joi.string().trim().max(1000).allow("").optional(),
+});
+
+export const previewRequestPoolTransferSchema = Joi.object({
+  requestIds: Joi.array().items(objectId).min(1).required(),
+  sourceBranchId: objectId.allow(null, "").optional(),
+  fallbackDestinationBranchId: objectId.allow(null, "").optional(),
+  itemQuantities: Joi.object().pattern(objectId, Joi.number().integer().min(1)).optional(),
+});
+
+export const convertRequestPoolTransferSchema = Joi.object({
+  requestIds: Joi.array().items(objectId).min(1).required(),
+  sourceBranchId: objectId.required(),
+  fallbackDestinationBranchId: objectId.allow(null, "").optional(),
+  remarks: Joi.string().trim().max(1000).allow("").optional(),
+  itemQuantities: Joi.object().pattern(objectId, Joi.number().integer().min(1)).optional(),
+  status: Joi.string().valid("DRAFT", "IN_TRANSIT").default("IN_TRANSIT").optional(),
 });

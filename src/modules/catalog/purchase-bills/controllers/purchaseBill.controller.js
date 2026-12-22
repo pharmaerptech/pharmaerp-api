@@ -106,6 +106,24 @@ export const ingestPurchaseBill = asyncHandler(async (req, res) => {
     .json(new ApiResponse(200, "Stock ingested successfully", bill));
 });
 
+export const getPurchaseBillTransferRequests = asyncHandler(async (req, res) => {
+  const result = await purchaseBillService.getBillTransferRequests(
+    req.params.billId,
+    req.workspaceId,
+    req.companyId
+  );
+
+  return res
+    .status(200)
+    .json(
+      new ApiResponse(
+        200,
+        "Linked request pool transfer candidates fetched successfully",
+        result
+      )
+    );
+});
+
 export const getPurchaseHistory = asyncHandler(async (req, res) => {
   const history = await purchaseBillService.getPurchaseHistory(
     req.params.productId,
@@ -393,6 +411,45 @@ export const convertRequestPoolToPOs = asyncHandler(async (req, res) => {
         result.sentImmediately
           ? "Purchase orders created & sent to Supplier Panel"
           : "Draft purchase orders created",
+        result
+      )
+    );
+});
+
+export const previewRequestPoolTransfer = asyncHandler(async (req, res) => {
+  const result = await requestPoolService.previewPoolTransfer(
+    {
+      workspaceId: req.workspaceId,
+      companyId: req.companyId,
+      activeBranchId: req.branchId || req.headers["x-branch-id"] || null,
+      workAccessLevel: req.workAccess?.level || null,
+    },
+    req.body
+  );
+  return res
+    .status(200)
+    .json(new ApiResponse(200, "Transfer allocation preview prepared", result));
+});
+
+export const convertRequestPoolToTransferOrders = asyncHandler(async (req, res) => {
+  const isStoreScoped = req.workAccess?.level === "store";
+  const result = await requestPoolService.convertPoolToTransferOrders(
+    {
+      workspaceId: req.workspaceId,
+      companyId: req.companyId,
+      activeBranchId: isStoreScoped ? (req.branchId || req.headers["x-branch-id"] || null) : null,
+      user: req.user,
+    },
+    req.body
+  );
+  return res
+    .status(201)
+    .json(
+      new ApiResponse(
+        201,
+        result.status === "DRAFT"
+          ? `Created ${result.orderCount} draft transfer order${result.orderCount === 1 ? "" : "s"}`
+          : `Created ${result.orderCount} transfer order${result.orderCount === 1 ? "" : "s"}`,
         result
       )
     );

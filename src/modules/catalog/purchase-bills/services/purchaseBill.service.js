@@ -30,6 +30,7 @@ import { getISTFinancialYearCode, getISTParts } from "../../../../utils/istDate.
 import SupplierSaleBill from "../../../../apps/supplier/sale-bills/models/supplierSaleBill.model.js";
 import SupplierUser from "../../../../apps/supplier/auth/models/supplierUser.model.js";
 import PurchaseBill from "../models/purchaseBill.model.js";
+import requestPoolService from "./requestPool.service.js";
 
 const resolveSupplierPaymentCashAccount = async (workspaceId, companyId, branchId = null) => {
   if (branchId) {
@@ -1314,7 +1315,44 @@ const ingestPurchaseBill = async (billId, workspaceId, companyId, branchId, user
     console.error("Failed to auto-create GSTR-2 entry for ingested purchase bill:", err);
   }
 
+  let transferCandidates = null;
+  if (mongoose.connection?.readyState === 1) {
+    try {
+      transferCandidates = await requestPoolService.findLinkedTransferRequestsForBill(
+        {
+          ...(updatedBill?.toObject ? updatedBill.toObject() : updatedBill),
+          branchId: effectiveBranchId || updatedBill?.branchId || bill.branchId,
+        },
+        companyId
+      );
+    } catch (tcErr) {
+      console.warn("[Purchase Ingest] Linked request pool lookup skipped:", tcErr?.message);
+    }
+  }
+
+  if (transferCandidates) {
+    const plain = updatedBill?.toObject ? updatedBill.toObject() : { ...updatedBill };
+    return {
+      ...plain,
+      transferCandidates,
+    };
+  }
+
   return updatedBill;
+};
+
+const getBillTransferRequests = async (billId, workspaceId, companyId) => {
+  const bill = await purchaseBillRepository.findPurchaseBillByIdAndWorkspace(
+    billId,
+    workspaceId,
+    companyId
+  );
+
+  if (!bill) {
+    throw new ApiError(404, "Purchase bill not found");
+  }
+
+  return requestPoolService.findLinkedTransferRequestsForBill(bill, companyId);
 };
 
 const getPurchaseHistory = async (productId, workspaceId, companyId, query = {}) => {
@@ -3404,6 +3442,7 @@ const purchaseBillService = {
   updatePurchaseBill,
   getPurchaseBills,
   getPurchaseBillById,
+  getBillTransferRequests,
   ingestPurchaseBill,
   getPurchaseHistory,
   payPurchaseBill,
