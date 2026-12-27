@@ -3,9 +3,11 @@ import CashExchange from "../models/cashExchange.model.js";
 import { getISTParts } from "../../../../../../utils/istDate.js";
 
 const POPULATE_CONFIG = [
+  { path: "companyId", select: "name legalName" },
   { path: "createdBy", select: "name email" },
   { path: "cancelledBy", select: "name email" },
   { path: "branchId", select: "name branchCode" },
+  { path: "shiftId", select: "shiftNo shiftName status openedAt" },
 ];
 
 // ---------------------------------------------------------------------------

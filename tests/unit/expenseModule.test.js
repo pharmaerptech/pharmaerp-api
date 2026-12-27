@@ -18,7 +18,8 @@ import {
 import Expense from "../../src/modules/finance/expenses/models/expense.model.js";
 import ExpenseCategory from "../../src/modules/finance/expenses/models/expenseCategory.model.js";
 import Account from "../../src/modules/finance/chart-of-accounts/models/account.model.js";
-import Ledger from "../../src/modules/finance/ledger/models/ledger.model.js";
+import AccountBalance from "../../src/modules/finance/account-balances/models/accountBalance.model.js";
+import BankAccount from "../../src/modules/finance/treasury/bank-management/bank-accounts/models/bankAccount.model.js";
 import JournalVoucher from "../../src/modules/finance/journal-vouchers/models/journalVoucher.model.js";
 import JournalLine from "../../src/modules/finance/journal-vouchers/models/journalLine.model.js";
 import journalVoucherService from "../../src/modules/finance/journal-vouchers/services/journalVoucher.service.js";
@@ -499,27 +500,181 @@ describe("Expense Module — Accounting, Validation, Shift Integrity & Reversal 
     expect(fakeSession.commitTransaction).toHaveBeenCalledTimes(1);
   });
 
-  // 11. Expense Ledger strictly excludes COGS/PURCHASE
-  it("getExpenseLedger excludes COGS and PURCHASE accounts", async () => {
-    const accSpy = jest.spyOn(Account, "find").mockReturnValue({
-      select: jest.fn().mockReturnValue({
-        sort: jest.fn().mockReturnValue({
-          lean: jest.fn().mockResolvedValue([]),
+  // 11. Strict Bank Account balance sufficiency validation
+  it("preparePaymentSource blocks BANK_ACCOUNT payment when available AccountBalance is insufficient", async () => {
+    const bankId = new mongoose.Types.ObjectId();
+    const ledgerAccId = new mongoose.Types.ObjectId();
+
+    jest.spyOn(BankAccount, "findOne").mockReturnValue({
+      populate: () => ({
+        session: jest.fn().mockResolvedValue({
+          _id: bankId,
+          companyId,
+          accountName: "HDFC Current",
+          accountNumber: "50200099118877",
+          ledgerAccountId: ledgerAccId,
+          bankMasterId: { name: "HDFC Bank" },
         }),
       }),
     });
-    const ledgerSpy = jest.spyOn(Ledger, "find");
 
-    const res = await expenseService.getExpenseLedger(workspaceId, companyId, {});
+    const lowBalChain = {
+      lean: jest.fn().mockResolvedValue({ balance: 3500, balanceType: "dr" }),
+      session: function () { return this; },
+    };
+    jest.spyOn(AccountBalance, "findOne").mockReturnValueOnce({
+      select: () => lowBalChain,
+    });
 
-    expect(accSpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        accountNature: "EXPENSE",
-        accountCategory: { $ne: "PURCHASE" },
-        accountCode: { $nin: ["COGS", "PURCHASE-DISCOUNT"] },
+    await expect(
+      expenseAccountingService.preparePaymentSource({
+        workspaceId,
+        companyId,
+        userId,
+        paymentInput: {
+          sourceType: "BANK_ACCOUNT",
+          bankAccountId: bankId.toString(),
+          paymentMode: "UPI",
+          amount: 5000,
+        },
       })
+    ).rejects.toThrow(/Insufficient balance in HDFC Bank/i);
+
+    const okBalChain = {
+      lean: jest.fn().mockResolvedValue({ balance: 12000, balanceType: "dr" }),
+      session: function () { return this; },
+    };
+    jest.spyOn(AccountBalance, "findOne").mockReturnValueOnce({
+      select: () => okBalChain,
+    });
+
+    const ok = await expenseAccountingService.preparePaymentSource({
+      workspaceId,
+      companyId,
+      userId,
+      paymentInput: {
+        sourceType: "BANK_ACCOUNT",
+        bankAccountId: bankId.toString(),
+        paymentMode: "UPI",
+        amount: 5000,
+      },
+    });
+    expect(ok.payAmount).toBe(5000);
+    expect(ok.availableBalance).toBe(12000);
+  });
+
+  // 13. SALARY-category expenses route running Cash directly without Shift/Day clearing
+  it("createExpense enables directCashPosting=true when recording a SALARY category expense", async () => {
+    const fakeSession = makeMockSession();
+    const catId = new mongoose.Types.ObjectId();
+    const salAccId = new mongoose.Types.ObjectId();
+    const branchCashAccId = new mongoose.Types.ObjectId();
+    const expenseId = new mongoose.Types.ObjectId();
+    const jvId = new mongoose.Types.ObjectId();
+
+    jest.spyOn(mongoose, "startSession").mockResolvedValue(fakeSession);
+    jest.spyOn(expenseRepository, "findByIdempotencyKey").mockResolvedValue(null);
+    jest.spyOn(financialPeriodRepository, "assertPeriodOpen").mockResolvedValue({
+      _id: new mongoose.Types.ObjectId(),
+    });
+    jest.spyOn(ExpenseCategory, "findOne").mockReturnValue({
+      session: jest.fn().mockResolvedValue({
+        _id: catId,
+        categoryName: "Salaries & Wages",
+        categoryKind: "SALARY",
+        ledgerAccountId: salAccId,
+        status: "active",
+        isStoreAllowed: true,
+      }),
+    });
+    jest.spyOn(Account, "findOne").mockReturnValue({
+      session: jest.fn().mockResolvedValue({
+        _id: salAccId,
+        accountCode: "SALARY-EXPENSE",
+        accountName: "Salaries & Wages",
+        accountNature: "EXPENSE",
+        accountCategory: "EXPENSE",
+        status: "active",
+      }),
+    });
+    const prepSpy = jest
+      .spyOn(expenseAccountingService, "preparePaymentSource")
+      .mockResolvedValue({
+        sourceType: "CASH_COUNTER",
+        cashPartition: "running",
+        directCashPosting: true,
+        paymentMode: "CASH",
+        payAmount: 5000,
+        branchId,
+        branchCash: { _id: new mongoose.Types.ObjectId() },
+        denominations: [{ denomination: 500, quantity: 10, subtotal: 5000 }],
+        creditAccountId: branchCashAccId,
+        settlementStatus: "DIRECT",
+        shiftId: null,
+        businessDayId: null,
+        bankAccount: null,
+        bankAccountSnapshot: null,
+      });
+    jest.spyOn(sequenceCounterService, "generateFormattedNumber").mockResolvedValue("EXP-2026-00055");
+    jest.spyOn(expenseRepository, "createExpense").mockResolvedValue({
+      _id: expenseId,
+      expenseNumber: "EXP-2026-00055",
+      title: "Staff Bonus",
+      payments: [],
+      save: jest.fn().mockResolvedValue(true),
+      toSafeObject: () => ({ _id: expenseId, expenseNumber: "EXP-2026-00055", status: "POSTED" }),
+    });
+    jest.spyOn(journalVoucherService, "createJournalVoucher").mockResolvedValue({
+      _id: jvId,
+      voucherNumber: "EXP-2026-00055",
+    });
+    jest.spyOn(expenseAccountingService, "recordPaymentTreasuryEntry").mockResolvedValue({
+      cashTransactionId: new mongoose.Types.ObjectId(),
+      bankTransactionId: null,
+    });
+    jest.spyOn(expenseRepository, "findById").mockResolvedValue({
+      _id: expenseId,
+      expenseNumber: "EXP-2026-00055",
+      journalVoucherId: jvId,
+      payments: [],
+      toSafeObject: () => ({ _id: expenseId, expenseNumber: "EXP-2026-00055", status: "POSTED" }),
+    });
+    jest.spyOn(JournalVoucher, "find").mockReturnValue({
+      select: jest.fn().mockReturnValue({ lean: jest.fn().mockResolvedValue([]) }),
+    });
+    jest.spyOn(JournalLine, "find").mockReturnValue({
+      populate: jest.fn().mockReturnValue({ lean: jest.fn().mockResolvedValue([]) }),
+    });
+    jest.spyOn(expenseAccountingService, "evaluateCancellationEligibility").mockResolvedValue({
+      canCancel: true,
+      blockCode: null,
+      blockReason: null,
+    });
+
+    await expenseService.createExpense(
+      workspaceId,
+      companyId,
+      mockUser,
+      {
+        expenseDate: "2026-12-20",
+        categoryId: catId.toString(),
+        title: "Staff Bonus",
+        baseAmount: 5000,
+        status: "POSTED",
+        settlementMode: "FULL",
+        initialPayment: {
+          amount: 5000,
+          sourceType: "CASH_COUNTER",
+          cashPartition: "running",
+          paymentMode: "CASH",
+          denominations: [{ denomination: 500, quantity: 10 }],
+        },
+      },
+      { branchId, isStoreLevel: true }
     );
-    expect(ledgerSpy).not.toHaveBeenCalled();
-    expect(res.entries).toEqual([]);
+
+    expect(prepSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ directCashPosting: true })
+    );
   });
 });

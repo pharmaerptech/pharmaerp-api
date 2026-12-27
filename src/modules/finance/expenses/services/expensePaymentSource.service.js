@@ -4,6 +4,8 @@ import BankAccount from "../../treasury/bank-management/bank-accounts/models/ban
 import AccountBalance from "../../account-balances/models/accountBalance.model.js";
 import BranchCash from "../../treasury/cash-management/branch-cash/models/branchCash.model.js";
 import BranchCashBalance from "../../treasury/cash-management/branch-cash/models/branchCashBalance.model.js";
+import CompanyCash from "../../treasury/cash-management/company-cash/models/companyCash.model.js";
+import CompanyCashBalance from "../../treasury/cash-management/company-cash/models/companyCashBalance.model.js";
 import { sumDenominations } from "../../treasury/cash-management/branch-cash/utils/denomination.util.js";
 import { BusinessDay } from "../../../operations/business-days/businessDay.model.js";
 import { Shift } from "../../../operations/shifts/shift.model.js";
@@ -12,6 +14,7 @@ import {
   isShiftForTodayIST,
 } from "../../../operations/shared/sessionDate.js";
 import { getTodayISTString } from "../../../../utils/istDate.js";
+import branchRepository from "../../../organization/branches/repositories/branch.repository.js";
 import { EXPENSE_BANK_PAYMENT_MODES } from "../constants/expense.constant.js";
 
 export const maskAccountNumber = (accountNumber = "") => {
@@ -31,13 +34,23 @@ const getPaymentSources = async (
   companyId,
   { branchId = null, isBusinessLevel = false, canViewBankBalance = true } = {}
 ) => {
-  if (!companyId || !mongoose.Types.ObjectId.isValid(companyId)) {
+  let resolvedCompanyId = companyId;
+  if ((!resolvedCompanyId || !mongoose.Types.ObjectId.isValid(resolvedCompanyId)) && branchId && mongoose.Types.ObjectId.isValid(branchId)) {
+    const branch = await branchRepository.findBranchById(branchId, {
+      select: "workspaceId companyId",
+    });
+    if (branch && String(branch.workspaceId) === String(workspaceId)) {
+      resolvedCompanyId = String(branch.companyId);
+    }
+  }
+
+  if (!resolvedCompanyId || !mongoose.Types.ObjectId.isValid(resolvedCompanyId)) {
     throw new ApiError(400, "Select a single company to load expense payment sources.");
   }
 
   const bankDocs = await BankAccount.find({
     workspaceId,
-    companyId,
+    companyId: resolvedCompanyId,
     isDeleted: false,
     isActive: true,
   })
@@ -49,7 +62,7 @@ const getPaymentSources = async (
   const balanceMap = new Map();
   if (ledgerIds.length > 0 && canViewBankBalance) {
     const balances = await AccountBalance.find({
-      companyId,
+      companyId: resolvedCompanyId,
       accountId: { $in: ledgerIds },
     })
       .select("accountId balance balanceType debitTotal creditTotal")
@@ -91,11 +104,11 @@ const getPaymentSources = async (
   let cashCounter = null;
   if (branchId && mongoose.Types.ObjectId.isValid(branchId)) {
     const [branchCash, cashBalance, activeDay, activeShift] = await Promise.all([
-      BranchCash.findOne({ workspaceId, companyId, branchId, isActive: true }).lean(),
-      BranchCashBalance.findOne({ companyId, branchId }).lean(),
+      BranchCash.findOne({ workspaceId, companyId: resolvedCompanyId, branchId, isActive: true }).lean(),
+      BranchCashBalance.findOne({ companyId: resolvedCompanyId, branchId }).lean(),
       BusinessDay.findOne({
         workspaceId,
-        companyId,
+        companyId: resolvedCompanyId,
         branchId,
         status: { $in: ["open", "closing"] },
       })
@@ -103,7 +116,7 @@ const getPaymentSources = async (
         .lean(),
       Shift.findOne({
         workspaceId,
-        companyId,
+        companyId: resolvedCompanyId,
         branchId,
         status: { $in: ["open", "closing"] },
       })
@@ -140,6 +153,9 @@ const getPaymentSources = async (
       blockReason = "Shift closing is currently in progress. Pay via Bank Account instead.";
     }
 
+    const isClosingInProgress =
+      activeDay?.status === "closing" || activeShift?.status === "closing";
+
     const runningTotal = cashBalance ? sumDenominations(cashBalance.runningDenominations) : 0;
     const frozenTotal = cashBalance ? sumDenominations(cashBalance.frozenDenominations) : 0;
 
@@ -167,18 +183,40 @@ const getPaymentSources = async (
         shiftNo: activeShift?.shiftNo || null,
         shiftName: activeShift?.shiftName || null,
         shiftStatus: activeShift?.status || "closed",
+        isClosingInProgress,
         canPayFromRunningCash: !blockCode,
+        canPayDirectRunningCash: Boolean(branchCash) && !isClosingInProgress,
         blockCode,
         blockReason,
       },
     };
   }
 
+  let companyCash = null;
+  if (isBusinessLevel) {
+    const [ccDoc, ccBal] = await Promise.all([
+      CompanyCash.findOne({ workspaceId, companyId: resolvedCompanyId, isActive: true }).lean(),
+      CompanyCashBalance.findOne({ workspaceId, companyId: resolvedCompanyId }).lean(),
+    ]);
+    const sortedDenoms = (ccBal?.denominations || []).sort(
+      (a, b) => b.denomination - a.denomination
+    );
+    companyCash = {
+      isInitialized: Boolean(ccDoc),
+      companyCashId: ccDoc?._id || null,
+      ledgerAccountId: ccDoc?.ledgerAccountId || null,
+      totalBalance: ccBal ? sumDenominations(sortedDenoms) : 0,
+      denominations: sortedDenoms,
+    };
+  }
+
   return {
     bankAccounts,
     cashCounter,
+    companyCash,
     allowedBankModes: EXPENSE_BANK_PAYMENT_MODES,
     allowFrozenVault: Boolean(isBusinessLevel),
+    allowCompanyCash: Boolean(isBusinessLevel),
   };
 };
 

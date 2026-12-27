@@ -97,7 +97,7 @@ const purchaseBillSchema = new mongoose.Schema(
     amountDue: { type: Number, default: 0 },
     paymentMode: {
       type: String,
-      enum: ["CREDIT", "CASH", "UPI", "BANK", "SPLIT"],
+      enum: ["CREDIT", "CASH", "COMPANY_CASH", "UPI", "BANK", "SPLIT"],
       default: "CREDIT",
     },
     paymentStatus: {
@@ -107,6 +107,7 @@ const purchaseBillSchema = new mongoose.Schema(
     },
     paymentSplits: {
       cash: { type: Number, default: 0 },
+      companyCash: { type: Number, default: 0 },
       upi: { type: Number, default: 0 },
       bank: { type: Number, default: 0 },
       creditNote: { type: Number, default: 0 },

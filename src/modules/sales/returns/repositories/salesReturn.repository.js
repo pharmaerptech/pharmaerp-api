@@ -1,7 +1,18 @@
 import mongoose from "mongoose";
 import SalesReturn from "../models/salesReturn.model.js";
+import "../../invoices/models/invoice.model.js";
+import "../../credit-notes/models/creditNote.model.js";
 import "../../../parties/customers/models/customer.model.js";
+import "../../../parties/customers/models/customerCreditTransaction.model.js";
+import "../../../organization/branches/models/branch.model.js";
+import "../../../organization/companies/models/company.model.js";
+import "../../../doctor/models/doctor.model.js";
 import "../../../operations/shifts/shift.model.js";
+import "../../../operations/business-days/businessDay.model.js";
+import "../../../core/users/models/user.model.js";
+import "../../../finance/treasury/payment-qr/models/paymentQr.model.js";
+import "../../../finance/treasury/bank-management/bank-accounts/models/bankAccount.model.js";
+import "../../../platform/global-catalog/bank-master/models/bankMaster.model.js";
 
 /**
  * Create a new sales return memo in the dedicated collection
@@ -38,12 +49,30 @@ const findSalesReturnById = async (returnId, companyId, workspaceId, session = n
   const queryBuilder = SalesReturn.findOne(query)
     .populate(
       "customerId",
-      "name mobile phone customerCode gstNumber billingAddress advanceBalance creditLimit"
+      "name mobile alternateMobile phone customerCode customerType gstNumber panNumber billingAddress advanceBalance creditLimit creditDays creditOutstanding"
     )
     .populate("branchId", "name branchCode")
-    .populate("doctorId", "name doctorCode specialty")
-    .populate("shiftId", "shiftNo shiftNumber openedAt status")
-    .populate("originalInvoiceId", "invoiceNo grandTotal date billingMode")
+    .populate("companyId", "companyCode name gstin pan email phones address")
+    .populate("doctorId", "name doctorCode hospitalName specialty registrationNumber mobile")
+    .populate("shiftId", "shiftNo shiftName shiftNumber openedAt closedAt status")
+    .populate("businessDayId", "businessDate istDate businessDayNo status")
+    .populate("originalInvoiceId", "invoiceNo grandTotal date billingMode paymentMethod status")
+    .populate("creditNoteId", "creditNoteNo totalAmount redeemedAmount balanceAmount status issueDate expiryDate isApproved")
+    .populate("creditTransactionId", "invoiceNo invoiceAmount paidAmount balanceDue dueDate status")
+    .populate("approvedBy", "fullName email userCode")
+    .populate("ingestionDetails.ingestedBranchId", "name branchCode")
+    .populate("ingestionDetails.ingestedBy", "fullName email")
+    .populate("scrapDetails.quarantinedBranchId", "name branchCode")
+    .populate("scrapDetails.quarantinedBy", "fullName email")
+    .populate({
+      path: "payments.paymentQrId",
+      select: "upiId label provider bankAccountId",
+      populate: {
+        path: "bankAccountId",
+        select: "accountName accountHolderName accountNumber branchName",
+        populate: { path: "bankMasterId", select: "bankName" },
+      },
+    })
     .lean();
 
   if (session) {

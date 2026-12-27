@@ -6,7 +6,7 @@ const findLinesByVoucherId = async (voucherId, options = {}) => {
     return [];
   }
   return JournalLine.find({ voucherId })
-    .populate("accountId", "accountName accountCode accountNature accountCategory")
+    .populate("accountId", "accountName accountCode accountNature accountCategory accountGroupId")
     .session(options.session || null);
 };
 

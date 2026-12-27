@@ -2,6 +2,8 @@ import mongoose from "mongoose";
 import AccountBalance from "../../account-balances/models/accountBalance.model.js";
 import Account from "../../chart-of-accounts/models/account.model.js";
 import Ledger from "../../ledger/models/ledger.model.js";
+import Employee from "../../../employees/models/employee.model.js";
+import employeeLedgerService from "../../../employees/services/employeeLedger.service.js";
 import { getISTDayBounds } from "../../../../utils/istDate.js";
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
@@ -411,6 +413,234 @@ const getSupplierLedger = async (workspaceId, companyId, query = {}) => {
 };
 
 // ────────────────────────────────────────────────────────────────
+// EMPLOYEE LEDGER
+// ────────────────────────────────────────────────────────────────
+
+/**
+ * Employee Ledger — fetches ledger entries for a specific employee or all employee accounts,
+ * computing opening/closing Dr (Advance) vs Cr (Payable) balances.
+ */
+const getEmployeeLedger = async (workspaceId, companyId, query = {}) => {
+  if (
+    !mongoose.Types.ObjectId.isValid(workspaceId) ||
+    (companyId && !mongoose.Types.ObjectId.isValid(companyId))
+  ) {
+    return { entries: [], total: 0, page: 1, limit: 50 };
+  }
+
+  const { accountId, employeeId, branchId, startDate, endDate, page, limit, all } = query;
+
+  let targetAccountId = accountId;
+  let targetEmployee = null;
+  let openingBalance = 0;
+  let openingBalanceType = "CR";
+
+  if (!targetAccountId && employeeId && mongoose.Types.ObjectId.isValid(employeeId)) {
+    const empQuery = { _id: employeeId, workspaceId, isDeleted: false };
+    if (companyId && mongoose.Types.ObjectId.isValid(companyId)) {
+      empQuery.companyId = companyId;
+    }
+    targetEmployee = await Employee.findOne(empQuery).lean();
+    if (targetEmployee) {
+      openingBalance = Number(targetEmployee.openingBalance) || 0;
+      openingBalanceType = String(targetEmployee.openingBalanceType || "cr").toUpperCase();
+      if (!targetEmployee.ledgerAccountId) {
+        const provisioned = await employeeLedgerService.ensureEmployeeLedgerAccount(
+          targetEmployee,
+          workspaceId,
+          targetEmployee.companyId || companyId
+        );
+        targetEmployee.ledgerAccountId = provisioned?._id || targetEmployee.ledgerAccountId;
+      }
+      if (targetEmployee.ledgerAccountId) {
+        targetAccountId = targetEmployee.ledgerAccountId;
+      }
+    }
+  } else if (targetAccountId && mongoose.Types.ObjectId.isValid(targetAccountId)) {
+    targetEmployee = await Employee.findOne({
+      workspaceId,
+      ledgerAccountId: targetAccountId,
+      isDeleted: false,
+    }).lean();
+    if (targetEmployee) {
+      openingBalance = Number(targetEmployee.openingBalance) || 0;
+      openingBalanceType = String(targetEmployee.openingBalanceType || "cr").toUpperCase();
+    }
+  }
+
+  let employeeAccountIds = [];
+  if (targetAccountId && mongoose.Types.ObjectId.isValid(targetAccountId)) {
+    employeeAccountIds = [new mongoose.Types.ObjectId(targetAccountId)];
+  } else if (branchId && mongoose.Types.ObjectId.isValid(branchId)) {
+    const empFilter = {
+      workspaceId,
+      branchId,
+      isDeleted: false,
+      ledgerAccountId: { $ne: null },
+    };
+    if (companyId && mongoose.Types.ObjectId.isValid(companyId)) {
+      empFilter.companyId = companyId;
+    }
+    const branchEmployees = await Employee.find(empFilter).select("ledgerAccountId").lean();
+    employeeAccountIds = branchEmployees
+      .map((e) => e.ledgerAccountId)
+      .filter(Boolean);
+  } else {
+    const accFilter = {
+      workspaceId,
+      accountCategory: "EMPLOYEE",
+      isDeleted: false,
+    };
+    if (companyId && mongoose.Types.ObjectId.isValid(companyId)) {
+      accFilter.companyId = companyId;
+    }
+    const empAccounts = await Account.find(accFilter).select("_id").lean();
+    employeeAccountIds = empAccounts.map((a) => a._id);
+  }
+
+  if (employeeAccountIds.length === 0) {
+    return {
+      entries: [],
+      total: 0,
+      page: 1,
+      limit: 50,
+      openingBalance,
+      openingBalanceType,
+      totals: {
+        debit: 0,
+        credit: 0,
+        closingBalance: openingBalance,
+        closingBalanceType: openingBalanceType,
+      },
+      employee: targetEmployee
+        ? {
+            _id: targetEmployee._id,
+            employeeCode: targetEmployee.employeeCode,
+            fullName: targetEmployee.fullName,
+            designation: targetEmployee.designation,
+            ledgerAccountId: targetAccountId || null,
+          }
+        : null,
+    };
+  }
+
+  const filter = { workspaceId, accountId: { $in: employeeAccountIds } };
+  if (companyId && mongoose.Types.ObjectId.isValid(companyId)) {
+    filter.companyId = companyId;
+  }
+
+  const dateRange = buildDateRangeFilter(startDate, endDate);
+  if (dateRange) {
+    filter.voucherDate = dateRange;
+  }
+
+  const aggMatch = {
+    workspaceId: new mongoose.Types.ObjectId(workspaceId),
+    accountId: {
+      $in: employeeAccountIds.map((id) =>
+        id instanceof mongoose.Types.ObjectId ? id : new mongoose.Types.ObjectId(id)
+      ),
+    },
+  };
+  if (companyId && mongoose.Types.ObjectId.isValid(companyId)) {
+    aggMatch.companyId = new mongoose.Types.ObjectId(companyId);
+  }
+  if (filter.voucherDate) {
+    aggMatch.voucherDate = filter.voucherDate;
+  }
+
+  let totalDebit = 0;
+  let totalCredit = 0;
+  try {
+    const totalAgg = await Ledger.aggregate([
+      { $match: aggMatch },
+      {
+        $group: {
+          _id: null,
+          totalDebit: { $sum: "$debit" },
+          totalCredit: { $sum: "$credit" },
+        },
+      },
+    ]);
+    totalDebit = round2(totalAgg[0]?.totalDebit || 0);
+    totalCredit = round2(totalAgg[0]?.totalCredit || 0);
+  } catch (aggErr) {
+    console.warn("Failed to aggregate employee ledger totals:", aggErr?.message);
+  }
+
+  const hasObInLedger = Boolean(
+    await Ledger.exists({ ...aggMatch, voucherNumber: /^OB-/ })
+  );
+  const effectiveOB = hasObInLedger ? 0 : openingBalance;
+  const isCr = openingBalanceType === "CR";
+  const effectiveDebit = round2(totalDebit + (!isCr ? effectiveOB : 0));
+  const effectiveCredit = round2(totalCredit + (isCr ? effectiveOB : 0));
+  const closingBalance = round2(Math.abs(effectiveCredit - effectiveDebit));
+  const closingBalanceType =
+    closingBalance <= 0.005 ? "SETTLED" : effectiveCredit >= effectiveDebit ? "CR" : "DR";
+
+  const totals = {
+    debit: totalDebit,
+    credit: totalCredit,
+    closingBalance,
+    closingBalanceType,
+  };
+
+  const sort = { updatedAt: -1, createdAt: -1, _id: -1 };
+  const empSummary = targetEmployee
+    ? {
+        _id: targetEmployee._id,
+        employeeCode: targetEmployee.employeeCode,
+        fullName: targetEmployee.fullName,
+        designation: targetEmployee.designation,
+        ledgerAccountId: targetAccountId || targetEmployee.ledgerAccountId || null,
+      }
+    : null;
+
+  if (all === true || all === "true") {
+    const entries = await Ledger.find(filter)
+      .populate("accountId", "accountName accountCode accountNature accountCategory")
+      .populate("voucherId", "voucherType referenceNumber narration status")
+      .sort(sort)
+      .lean();
+    return {
+      entries,
+      total: entries.length,
+      openingBalance,
+      openingBalanceType,
+      totals,
+      employee: empSummary,
+    };
+  }
+
+  const pg = Math.max(1, parseInt(page) || 1);
+  const lim = Math.min(200, Math.max(1, parseInt(limit) || 50));
+  const skip = (pg - 1) * lim;
+
+  const [entries, total] = await Promise.all([
+    Ledger.find(filter)
+      .populate("accountId", "accountName accountCode accountNature accountCategory")
+      .populate("voucherId", "voucherType referenceNumber narration status")
+      .sort(sort)
+      .skip(skip)
+      .limit(lim)
+      .lean(),
+    Ledger.countDocuments(filter),
+  ]);
+
+  return {
+    entries,
+    total,
+    page: pg,
+    limit: lim,
+    openingBalance,
+    openingBalanceType,
+    totals,
+    employee: empSummary,
+  };
+};
+
+// ────────────────────────────────────────────────────────────────
 // CASH BOOK
 // ────────────────────────────────────────────────────────────────
 
@@ -432,7 +662,14 @@ const getCashBook = async (workspaceId, companyId, query = {}) => {
   const accountFilter = {
     workspaceId,
     accountCategory: "CASH",
-    accountCode: { $nin: ["CHEQ_IN_TRANSIT", "SYS-CASH-IN-TRANSIT", "SYS-COUNTER-CASH"] },
+    accountCode: {
+      $nin: [
+        "CHEQ_IN_TRANSIT",
+        "SYS-CASH-IN-TRANSIT",
+        "SYS-COUNTER-CASH",
+        "SYS-COMPANY-CASH-TRANSIT",
+      ],
+    },
     isDeleted: false,
   };
   if (companyId && mongoose.Types.ObjectId.isValid(companyId)) {
@@ -1079,6 +1316,7 @@ export default {
   getGeneralLedger,
   getCustomerLedger,
   getSupplierLedger,
+  getEmployeeLedger,
   getCashBook,
   getBankBook,
   getProfitLoss,

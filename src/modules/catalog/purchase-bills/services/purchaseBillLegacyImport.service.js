@@ -188,7 +188,13 @@ const importSupplierBills = async (filePath, workspaceId, companyId, branchId, u
       workspaceId,
       companyId,
       accountCategory: "CASH",
-      accountCode: { $nin: ["SYS-COUNTER-CASH", "SYS-CASH-IN-TRANSIT"] },
+      accountCode: {
+        $nin: [
+          "SYS-COUNTER-CASH",
+          "SYS-CASH-IN-TRANSIT",
+          "SYS-COMPANY-CASH-TRANSIT",
+        ],
+      },
     }));
 
   if (stockAccount) {

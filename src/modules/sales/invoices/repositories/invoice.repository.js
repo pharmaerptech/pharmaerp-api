@@ -2,7 +2,13 @@ import mongoose from "mongoose";
 import SalesInvoice from "../models/invoice.model.js";
 import SalesReturn from "../../returns/models/salesReturn.model.js";
 import "../../../parties/customers/models/customer.model.js";
+import "../../../parties/customers/models/customerCreditTransaction.model.js";
+import "../../../organization/branches/models/branch.model.js";
+import "../../../organization/companies/models/company.model.js";
+import "../../../doctor/models/doctor.model.js";
 import "../../../operations/shifts/shift.model.js";
+import "../../../operations/business-days/businessDay.model.js";
+import "../../../core/users/models/user.model.js";
 import "../../../finance/treasury/payment-qr/models/paymentQr.model.js";
 import "../../../finance/treasury/bank-management/bank-accounts/models/bankAccount.model.js";
 import "../../../platform/global-catalog/bank-master/models/bankMaster.model.js";
@@ -57,8 +63,13 @@ const getInvoiceById = async (invoiceId, companyId, workspaceId, session = null)
   const queryBuilder = SalesInvoice.findOne(query)
     .populate("customerId", "name mobile alternateMobile phone contactNumber contact customerCode customerType gstNumber panNumber billingAddress creditLimit creditDays advanceBalance creditOutstanding")
     .populate("branchId", "name branchCode")
-    .populate("doctorId", "name doctorCode qualification specialty mobile phone clinicHospitalName")
+    .populate("companyId", "companyCode name gstin pan email phones address")
+    .populate("doctorId", "name doctorCode hospitalName specialty registrationNumber mobile email")
     .populate("shiftId", "status shiftNo shiftName shiftNumber openPeriod openedAt closedAt branchId")
+    .populate("businessDayId", "businessDate istDate businessDayNo status actualOpenedAt actualClosedAt")
+    .populate("destinationCompanyId", "companyCode name gstin")
+    .populate("cancelledBy", "fullName email userCode")
+    .populate("creditTransactionId", "invoiceNo invoiceDate invoiceAmount paidAmount balanceDue dueDate status")
     .populate({
       path: "paymentQrId",
       select: "upiId label provider bankAccountId",
@@ -95,7 +106,7 @@ const getInvoiceById = async (invoiceId, companyId, workspaceId, session = null)
         ],
         isDeleted: false,
       })
-        .select("returnNo invoiceNo date grandTotal returnType refundMethod paymentMethod items")
+        .select("returnNo invoiceNo date grandTotal returnType refundMethod paymentMethod status returnMotive items")
         .sort({ date: 1, createdAt: 1 })
         .lean();
 
@@ -107,6 +118,8 @@ const getInvoiceById = async (invoiceId, companyId, workspaceId, session = null)
           returnAmount: r.grandTotal,
           returnType: r.returnType,
           refundMethod: r.refundMethod || r.paymentMethod,
+          status: r.status,
+          returnMotive: r.returnMotive,
           items: r.items,
         }));
         inv.returnInvoiceIds = linkedReturns.map((r) => r._id);

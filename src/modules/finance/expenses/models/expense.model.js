@@ -55,6 +55,7 @@ const expensePaymentSubSchema = new mongoose.Schema(
     shiftId: { type: mongoose.Schema.Types.ObjectId, ref: "Shift", default: null },
     businessDayId: { type: mongoose.Schema.Types.ObjectId, ref: "BusinessDay", default: null },
     cashTransactionId: { type: mongoose.Schema.Types.ObjectId, ref: "CashTransaction", default: null },
+    companyCashTransactionId: { type: mongoose.Schema.Types.ObjectId, ref: "CompanyCashTransaction", default: null },
     bankTransactionId: { type: mongoose.Schema.Types.ObjectId, ref: "BankTransaction", default: null },
     journalVoucherId: { type: mongoose.Schema.Types.ObjectId, ref: "JournalVoucher", default: null },
     journalVoucherNumber: { type: String, default: null },
@@ -173,6 +174,68 @@ const expenseSchema = new mongoose.Schema(
       periodFrom: { type: Date, default: null },
       periodTo: { type: Date, default: null },
     },
+    // Dedicated Salary / Payroll links (optional — set for Employee salaries & advances)
+    employeeId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Employee",
+      default: null,
+      index: true,
+    },
+    payrollRunId: {
+      type: String,
+      trim: true,
+      default: null,
+      index: true,
+    },
+    salaryMeta: {
+      paymentNature: {
+        type: String,
+        enum: [
+          "SALARY",
+          "ADVANCE",
+          "MONTHLY_SALARY",
+          "WEEKLY_WAGES",
+          "SALARY_ADVANCE",
+          "BONUS_INCENTIVE",
+          null,
+        ],
+        default: null,
+      },
+      payPeriodMonth: { type: String, trim: true, default: "" },
+      employeeCodeSnapshot: { type: String, trim: true, default: "" },
+      employeeNameSnapshot: { type: String, trim: true, default: "" },
+      designationSnapshot: { type: String, trim: true, default: "" },
+      employmentTypeSnapshot: { type: String, trim: true, default: "" },
+      salaryCycle: { type: String, trim: true, default: "" },
+      paymentSplitMode: {
+        type: String,
+        enum: ["CASH", "COMPANY_CASH", "BANK", "SPLIT", null],
+        default: null,
+      },
+      settlementMode: {
+        type: String,
+        enum: ["FULL", "PARTIAL", "UNPAID", null],
+        default: null,
+      },
+      cashAmount: { type: Number, default: 0 },
+      bankAmount: { type: Number, default: 0 },
+      employeeBankSnapshot: {
+        accountHolderName: { type: String, trim: true, default: "" },
+        bankName: { type: String, trim: true, default: "" },
+        maskedAccountNumber: { type: String, trim: true, default: "" },
+        ifscCode: { type: String, trim: true, default: "" },
+        upiId: { type: String, trim: true, default: "" },
+      },
+      workedDays: { type: Number, default: null },
+      totalWorkingDays: { type: Number, default: null },
+      basePay: { type: Number, default: 0 },
+      overtimePay: { type: Number, default: 0 },
+      bonusAmount: { type: Number, default: 0 },
+      allowancesAmount: { type: Number, default: 0 },
+      deductionsAmount: { type: Number, default: 0 },
+      advanceRecoveredAmount: { type: Number, default: 0 },
+      netSalaryAmount: { type: Number, default: 0 },
+    },
     baseAmount: { type: Number, required: true, min: 0.01 },
     isGstApplied: { type: Boolean, default: false },
     gstInclusive: { type: Boolean, default: false },
@@ -266,6 +329,12 @@ expenseSchema.index({
 expenseSchema.index({ workspaceId: 1, companyId: 1, istDate: -1, createdAt: -1 });
 expenseSchema.index({ workspaceId: 1, companyId: 1, expenseAccountId: 1, expenseDate: -1 });
 expenseSchema.index({ workspaceId: 1, companyId: 1, categoryId: 1, expenseDate: -1 });
+expenseSchema.index({
+  companyId: 1,
+  employeeId: 1,
+  "salaryMeta.payPeriodMonth": 1,
+  "salaryMeta.paymentNature": 1,
+});
 
 export const Expense =
   mongoose.models.Expense || mongoose.model("Expense", expenseSchema);

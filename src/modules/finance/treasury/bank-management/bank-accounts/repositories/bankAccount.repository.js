@@ -21,7 +21,7 @@ const findBankAccountByIdCompanyAndWorkspace = async (id, companyId, workspaceId
     isDeleted: false,
   })
     .populate("bankMasterId", "name logoUrl")
-    .populate("ledgerAccountId", "accountName accountCode status openingBalance openingBalanceType")
+    .populate("ledgerAccountId", "accountName accountCode accountNature accountGroupId status openingBalance openingBalanceType")
     .session(options.session || null);
 };
 
@@ -66,7 +66,7 @@ const getBankAccounts = async (workspaceId, companyId, filters = {}, options = {
     const bankAccounts = await BankAccount.find(query)
       .populate("companyId", "name legalName code")
       .populate("bankMasterId", "name logoUrl")
-      .populate("ledgerAccountId", "accountName accountCode status openingBalance openingBalanceType")
+      .populate("ledgerAccountId", "accountName accountCode accountNature accountGroupId status openingBalance openingBalanceType")
       .sort(sort)
       .session(options.session || null);
     return { bankAccounts, total: bankAccounts.length };
@@ -80,7 +80,7 @@ const getBankAccounts = async (workspaceId, companyId, filters = {}, options = {
     BankAccount.find(query)
       .populate("companyId", "name legalName code")
       .populate("bankMasterId", "name logoUrl")
-      .populate("ledgerAccountId", "accountName accountCode status openingBalance openingBalanceType")
+      .populate("ledgerAccountId", "accountName accountCode accountNature accountGroupId status openingBalance openingBalanceType")
       .sort(sort)
       .skip(skip)
       .limit(limit)

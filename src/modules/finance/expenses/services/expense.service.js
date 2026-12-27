@@ -10,10 +10,18 @@ import { VOUCHER_TYPE } from "../../journal-vouchers/constants/voucherType.const
 import { VOUCHER_STATUS } from "../../journal-vouchers/constants/voucherStatus.constant.js";
 import cashTransactionService from "../../treasury/cash-management/cash-transactions/services/cashTransaction.service.js";
 import { CASH_SOURCE_TYPE } from "../../treasury/cash-management/cash-transactions/constants/cashTransaction.constant.js";
+import CompanyCashTransaction from "../../treasury/cash-management/company-cash/models/companyCashTransaction.model.js";
+import companyCashRepository from "../../treasury/cash-management/company-cash/repositories/companyCash.repository.js";
+import {
+  COMPANY_CASH_LEDGER_ACTION,
+  COMPANY_CASH_TX_STATUS,
+} from "../../treasury/cash-management/company-cash/constants/companyCash.constant.js";
 import BankTransaction from "../../treasury/bank-management/bank-transactions/models/bankTransaction.model.js";
 import { BANK_TRANSACTION_STATUS } from "../../treasury/bank-management/bank-transactions/constants/bankTransaction.constant.js";
 import sequenceCounterService from "../../shared/sequenceCounter.service.js";
 import { getISTDateString, getISTDayBounds, getISTParts } from "../../../../utils/istDate.js";
+import Employee from "../../../employees/models/employee.model.js";
+import employeeLedgerService from "../../../employees/services/employeeLedger.service.js";
 import Expense from "../models/expense.model.js";
 import ExpenseCategory from "../models/expenseCategory.model.js";
 import expenseRepository from "../repositories/expense.repository.js";
@@ -308,6 +316,7 @@ const createExpense = async (
         paymentInput: { ...payload.initialPayment, amount: payAmt },
         fallbackBranchId: effectiveBranchId,
         isBusinessLevel: !isStoreLevel,
+        directCashPosting: categoryKind === EXPENSE_CATEGORY_KIND.SALARY,
         session,
       });
     }
@@ -436,8 +445,9 @@ const createExpense = async (
           note: payload.initialPayment.note || "",
           shiftId: preparedPayment.shiftId,
           businessDayId: preparedPayment.businessDayId,
-          cashTransactionId: treasuryIds.cashTransactionId,
-          bankTransactionId: treasuryIds.bankTransactionId,
+          cashTransactionId: treasuryIds.cashTransactionId || null,
+          companyCashTransactionId: treasuryIds.companyCashTransactionId || null,
+          bankTransactionId: treasuryIds.bankTransactionId || null,
           journalVoucherId: jv._id,
           journalVoucherNumber: jv.voucherNumber,
           status: EXPENSE_PAYMENT_RECORD_STATUS.POSTED,
@@ -522,6 +532,8 @@ const postDraftExpense = async (
         paymentInput: { ...payload.initialPayment, amount: payAmt },
         fallbackBranchId: expense.branchId || branchId,
         isBusinessLevel: !isStoreLevel,
+        directCashPosting:
+          expense.categoryKind === EXPENSE_CATEGORY_KIND.SALARY || Boolean(expense.employeeId),
         session,
       });
     }
@@ -612,8 +624,9 @@ const postDraftExpense = async (
         note: payload.initialPayment.note || "",
         shiftId: preparedPayment.shiftId,
         businessDayId: preparedPayment.businessDayId,
-        cashTransactionId: treasuryIds.cashTransactionId,
-        bankTransactionId: treasuryIds.bankTransactionId,
+        cashTransactionId: treasuryIds.cashTransactionId || null,
+        companyCashTransactionId: treasuryIds.companyCashTransactionId || null,
+        bankTransactionId: treasuryIds.bankTransactionId || null,
         journalVoucherId: jv._id,
         journalVoucherNumber: jv.voucherNumber,
         status: EXPENSE_PAYMENT_RECORD_STATUS.POSTED,
@@ -815,11 +828,36 @@ const payExpense = async (
       paymentInput: { ...paymentInput, amount: payAmt },
       fallbackBranchId: expense.branchId || branchId,
       isBusinessLevel: !isStoreLevel,
+      directCashPosting:
+        expense.categoryKind === EXPENSE_CATEGORY_KIND.SALARY || Boolean(expense.employeeId),
       session,
     });
 
-    // Resolve payable account (backfill if missing)
+    // Resolve payable account (employee personal ledger if employee voucher, else COA fallback)
+    let linkedEmployee = null;
+    if (expense.employeeId) {
+      linkedEmployee = await Employee.findOne({
+        _id: expense.employeeId,
+        workspaceId,
+        isDeleted: false,
+      }).session(session);
+    }
+
     let payableAccountId = expense.payableAccountId;
+    if (!payableAccountId && linkedEmployee) {
+      const empAccount = await employeeLedgerService.ensureEmployeeLedgerAccount(
+        linkedEmployee,
+        workspaceId,
+        companyId,
+        actor.id,
+        session
+      );
+      payableAccountId = empAccount?._id || linkedEmployee.ledgerAccountId;
+      if (payableAccountId) {
+        expense.payableAccountId = payableAccountId;
+      }
+    }
+
     if (!payableAccountId) {
       const payableAcc = await expenseAccountingService.resolveExpensePayableAccount(
         workspaceId,
@@ -895,8 +933,9 @@ const payExpense = async (
       note: paymentInput.note || "",
       shiftId: prepared.shiftId,
       businessDayId: prepared.businessDayId,
-      cashTransactionId: treasuryIds.cashTransactionId,
-      bankTransactionId: treasuryIds.bankTransactionId,
+      cashTransactionId: treasuryIds.cashTransactionId || null,
+      companyCashTransactionId: treasuryIds.companyCashTransactionId || null,
+      bankTransactionId: treasuryIds.bankTransactionId || null,
       journalVoucherId: jv._id,
       journalVoucherNumber: jv.voucherNumber,
       status: EXPENSE_PAYMENT_RECORD_STATUS.POSTED,
@@ -912,6 +951,11 @@ const payExpense = async (
     expense.updatedByEmail = actor.email;
 
     await expense.save({ session });
+    if (linkedEmployee && linkedEmployee.ledgerAccountId) {
+      await employeeLedgerService.syncEmployeeAdvanceBalanceFromLedger(linkedEmployee, {
+        session,
+      });
+    }
     await session.commitTransaction();
 
     return getExpenseById(expense._id, workspaceId, companyId);
@@ -983,6 +1027,41 @@ const cancelExpense = async (
           );
         }
 
+        if (p.companyCashTransactionId) {
+          if (Array.isArray(p.denominations) && p.denominations.length > 0) {
+            await companyCashRepository.addDenominations(
+              companyId,
+              p.denominations,
+              actor.id,
+              { session }
+            );
+          }
+          await CompanyCashTransaction.updateOne(
+            { _id: p.companyCashTransactionId, companyId, workspaceId },
+            {
+              $set: {
+                status: COMPANY_CASH_TX_STATUS.CANCELLED,
+                cancelledAt: new Date(),
+                cancelledBy: actor.id,
+                cancellationReason: reason,
+              },
+            },
+            { session }
+          );
+          await companyCashRepository.pushCashLedgerEntry(
+            companyId,
+            {
+              action: COMPANY_CASH_LEDGER_ACTION.REVERSAL,
+              amount: p.amount,
+              note: `Cancelled ${expense.expenseNumber}: ${reason}`,
+              referenceNumber: expense.expenseNumber,
+              userId: actor.id,
+              date: new Date(),
+            },
+            { session }
+          );
+        }
+
         if (p.bankTransactionId) {
           await BankTransaction.updateOne(
             { _id: p.bankTransactionId, companyId, workspaceId },
@@ -1028,6 +1107,62 @@ const cancelExpense = async (
           actor.id,
           { session, reason }
         );
+      }
+    }
+
+    if (expense.status === EXPENSE_STATUS.POSTED && expense.employeeId && expense.salaryMeta?.paymentNature) {
+      const emp = await Employee.findOne({ _id: expense.employeeId }).session(session);
+      if (emp) {
+        const nature = expense.salaryMeta.paymentNature;
+        if (emp.ledgerAccountId) {
+          if (nature === "ADVANCE" || nature === "SALARY_ADVANCE") {
+            const advanceIssued = round2(expense.paidAmount || expense.totalAmount || 0);
+            if (Number(emp.advanceBalance || 0) + 0.01 < advanceIssued) {
+              throw new ApiError(
+                409,
+                "Cannot cancel this salary advance because part of it has already been recovered in a subsequent salary voucher. Cancel the recovering salary voucher first."
+              );
+            }
+          }
+          await employeeLedgerService.syncEmployeeAdvanceBalanceFromLedger(emp, {
+            session,
+            persist: false,
+          });
+        } else {
+          if (nature === "ADVANCE" || nature === "SALARY_ADVANCE") {
+            const advanceIssued = round2(expense.paidAmount || expense.totalAmount || 0);
+            if (Number(emp.advanceBalance || 0) + 0.01 < advanceIssued) {
+              throw new ApiError(
+                409,
+                "Cannot cancel this salary advance because part of it has already been recovered in a subsequent salary voucher. Cancel the recovering salary voucher first."
+              );
+            }
+            emp.advanceBalance = round2(Math.max(0, Number(emp.advanceBalance || 0) - advanceIssued));
+          } else if (Number(expense.salaryMeta.advanceRecoveredAmount || 0) > 0) {
+            emp.advanceBalance = round2(
+              Number(emp.advanceBalance || 0) + Number(expense.salaryMeta.advanceRecoveredAmount || 0)
+            );
+          }
+        }
+
+        if (nature === "SALARY" || nature === "MONTHLY_SALARY") {
+          const latestRemaining = await Expense.findOne({
+            workspaceId,
+            employeeId: emp._id,
+            _id: { $ne: expense._id },
+            isDeleted: false,
+            status: { $ne: EXPENSE_STATUS.CANCELLED },
+            "salaryMeta.paymentNature": { $in: ["SALARY", "MONTHLY_SALARY"] },
+          })
+            .sort({ expenseDate: -1 })
+            .select("expenseDate salaryMeta.payPeriodMonth")
+            .session(session);
+
+          emp.lastSalaryPaidAt = latestRemaining?.expenseDate || null;
+          emp.lastSalaryPeriodMonth = latestRemaining?.salaryMeta?.payPeriodMonth || null;
+        }
+
+        await emp.save({ session });
       }
     }
 
@@ -1179,39 +1314,6 @@ const getExpenseById = async (
   };
 };
 
-const getExpenseLedger = async (
-  workspaceId,
-  companyId,
-  query = {},
-  { branchId = null, isStoreLevel = false } = {}
-) => {
-  let accountId = query.accountId;
-  if ((!accountId || accountId === "all") && query.categoryId && mongoose.Types.ObjectId.isValid(query.categoryId)) {
-    const cat = await ExpenseCategory.findOne({
-      _id: query.categoryId,
-      workspaceId,
-      ...(companyId ? { companyId } : {}),
-      isDeleted: false,
-    })
-      .select("ledgerAccountId")
-      .lean();
-    if (cat?.ledgerAccountId) {
-      accountId = String(cat.ledgerAccountId);
-    }
-  }
-
-  return expenseRepository.getExpenseLedger(
-    workspaceId,
-    companyId,
-    {
-      ...query,
-      accountId,
-      branchId: isStoreLevel ? branchId : query.branchId,
-    },
-    { page: query.page, limit: query.limit }
-  );
-};
-
 export default {
   resolveExpenseDate,
   createExpense,
@@ -1222,5 +1324,4 @@ export default {
   deleteDraftExpense,
   listExpenses,
   getExpenseById,
-  getExpenseLedger,
 };

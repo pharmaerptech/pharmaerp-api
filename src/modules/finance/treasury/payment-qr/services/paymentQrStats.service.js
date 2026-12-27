@@ -304,12 +304,15 @@ const getUpiTransactions = async (workspaceId, companyId, branchId, query = {}) 
       upiId: q.upiId,
       label: q.label,
       provider: q.provider,
+      isPrimary: Boolean(q.isPrimary),
+      status: q.status || "active",
       branchId: q.branchId,
       bankAccount: {
         _id: b._id || null,
         accountName: b.accountName || bankTitle,
         bankName: bankTitle,
         accountNumber: maskedAcc,
+        ifscCode: b.ifscCode || "",
       },
     });
   }
@@ -385,7 +388,7 @@ const getUpiTransactions = async (workspaceId, companyId, branchId, query = {}) 
 
     const invoices = await SalesInvoice.find(invMatch)
       .select("invoiceNo date grandTotal subtotal tax discount paymentMethod paymentQrId payments customerId shiftId branchId status items createdByName createdByEmail createdAt updatedAt")
-      .populate({ path: "customerId", select: "name mobile phone" })
+      .populate({ path: "customerId", select: "name mobile phone customerCode" })
       .populate({ path: "shiftId", select: "shiftNo shiftName openPeriod status" })
       .populate({ path: "branchId", select: "name branchCode" })
       .lean();
@@ -457,12 +460,15 @@ const getUpiTransactions = async (workspaceId, companyId, branchId, query = {}) 
             _id: cust._id || null,
             name: cust.name || "Walk-in Retail Customer",
             mobile: custPhone,
+            customerCode: cust.customerCode || null,
           },
           shift: {
             _id: shiftObj._id || null,
             shiftNo: shiftObj.shiftNo || null,
             shiftName: shiftTitle,
+            status: shiftObj.status || null,
           },
+          paymentMethod: inv.paymentMethod || "UPI",
           narration: `Retail Sale Invoice payment via UPI`,
           status: inv.status || "Paid",
           details: {
@@ -492,8 +498,8 @@ const getUpiTransactions = async (workspaceId, companyId, branchId, query = {}) 
 
     const creditDocs = await CustomerCreditTransaction.find(creditMatch)
       .select("customerId invoiceNo invoiceAmount balanceDue settlements branchId")
-      .populate({ path: "customerId", select: "name mobile phone" })
-      .populate({ path: "settlements.shiftId", select: "shiftNo shiftName" })
+      .populate({ path: "customerId", select: "name mobile phone customerCode" })
+      .populate({ path: "settlements.shiftId", select: "shiftNo shiftName status" })
       .populate({ path: "settlements.createdBy", select: "name email" })
       .populate({ path: "branchId", select: "name branchCode" })
       .lean();
@@ -532,12 +538,15 @@ const getUpiTransactions = async (workspaceId, companyId, branchId, query = {}) 
             _id: cust._id || null,
             name: cust.name || "Customer",
             mobile: custPhone,
+            customerCode: cust.customerCode || null,
           },
           shift: {
             _id: shiftObj._id || null,
             shiftNo: shiftObj.shiftNo || null,
             shiftName: shiftTitle,
+            status: shiftObj.status || null,
           },
+          paymentMethod: s.paymentMethod || "UPI",
           narration: s.narration || `Credit settlement for Invoice ${doc.invoiceNo || ""}`,
           status: "SETTLED",
           details: {
@@ -603,8 +612,8 @@ const getUpiTransactions = async (workspaceId, companyId, branchId, query = {}) 
 
     const advances = await CustomerAdvanceTransaction.find(advMatch)
       .select("customerId amount balanceAfter referenceType referenceId referenceNumber paymentQrId paymentDetails shiftId branchId narration status createdBy createdAt")
-      .populate({ path: "customerId", select: "name mobile phone" })
-      .populate({ path: "shiftId", select: "shiftNo shiftName" })
+      .populate({ path: "customerId", select: "name mobile phone customerCode" })
+      .populate({ path: "shiftId", select: "shiftNo shiftName status" })
       .populate({ path: "createdBy", select: "name email" })
       .populate({ path: "branchId", select: "name branchCode" })
       .lean();
@@ -636,12 +645,15 @@ const getUpiTransactions = async (workspaceId, companyId, branchId, query = {}) 
           _id: cust._id || null,
           name: cust.name || "Customer",
           mobile: custPhone,
+          customerCode: cust.customerCode || null,
         },
         shift: {
           _id: shiftObj._id || null,
           shiftNo: shiftObj.shiftNo || null,
           shiftName: shiftTitle,
+          status: shiftObj.status || null,
         },
+        paymentMethod: "UPI",
         narration: adv.narration || "Customer advance deposit via UPI",
         status: adv.status || "ACTIVE",
         details: {

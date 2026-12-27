@@ -7,6 +7,7 @@ import { ACCOUNT_STATUS } from "../constants/account.constant.js";
 
 import Customer from "../../../parties/customers/models/customer.model.js";
 import Supplier from "../../../parties/suppliers/models/supplier.model.js";
+import Employee from "../../../employees/models/employee.model.js";
 
 const createAccount = async (workspaceId, companyId, userId, payload) => {
   const {
@@ -211,6 +212,18 @@ const deleteAccount = async (accountId, companyId, workspaceId, userId) => {
     throw new ApiError(
       400,
       "Cannot delete account because it is linked to an active supplier ledger",
+    );
+  }
+
+  // Check if linked to active employees
+  const isLinkedToEmployee = await Employee.exists({
+    ledgerAccountId: accountId,
+    isDeleted: false,
+  });
+  if (isLinkedToEmployee) {
+    throw new ApiError(
+      400,
+      "Cannot delete account because it is linked to an active employee ledger",
     );
   }
 

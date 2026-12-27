@@ -6,8 +6,11 @@ const findVoucherById = async (voucherId, options = {}) => {
     return null;
   }
   return JournalVoucher.findById(voucherId)
+    .populate("companyId", "name code")
     .populate("createdBy", "name email")
     .populate("postedBy", "name email")
+    .populate("cancelledBy", "name email")
+    .populate("reversedFromVoucherId", "voucherNumber voucherDate status")
     .session(options.session || null);
 };
 
@@ -30,8 +33,11 @@ const findVoucherByIdCompanyAndWorkspace = async (
     companyId,
     workspaceId,
   })
+    .populate("companyId", "name code")
     .populate("createdBy", "name email")
     .populate("postedBy", "name email")
+    .populate("cancelledBy", "name email")
+    .populate("reversedFromVoucherId", "voucherNumber voucherDate status")
     .session(options.session || null);
 };
 

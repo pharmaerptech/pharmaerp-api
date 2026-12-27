@@ -194,15 +194,3 @@ export const listExpensesQuerySchema = Joi.object({
   page: Joi.number().integer().min(1).default(1),
   limit: Joi.number().integer().min(1).max(100).default(20),
 });
-
-export const expenseLedgerQuerySchema = Joi.object({
-  search: Joi.string().trim().max(120).allow("").optional(),
-  companyId: Joi.string().allow("", "all").optional(),
-  branchId: Joi.string().allow("", "all").optional(),
-  accountId: Joi.string().allow("", "all").optional(),
-  categoryId: Joi.string().allow("", "all").optional(),
-  startDate: Joi.string().allow("").optional(),
-  endDate: Joi.string().allow("").optional(),
-  page: Joi.number().integer().min(1).default(1),
-  limit: Joi.number().integer().min(1).max(100).default(20),
-});

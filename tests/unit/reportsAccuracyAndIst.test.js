@@ -2,6 +2,9 @@ import { jest, describe, it, expect, afterEach } from "@jest/globals";
 import mongoose from "mongoose";
 import Account from "../../src/modules/finance/chart-of-accounts/models/account.model.js";
 import Ledger from "../../src/modules/finance/ledger/models/ledger.model.js";
+import Employee from "../../src/modules/employees/models/employee.model.js";
+import employeeLedgerService from "../../src/modules/employees/services/employeeLedger.service.js";
+import { employeeLedgerQuerySchema } from "../../src/modules/finance/reports/validations/reports.validation.js";
 import reportsService, { buildDateRangeFilter } from "../../src/modules/finance/reports/services/reports.service.js";
 import pharmacyReportsService from "../../src/modules/reports/services/pharmacyReports.service.js";
 import SalesInvoice from "../../src/modules/sales/invoices/models/invoice.model.js";
@@ -27,7 +30,7 @@ describe("Reports Accuracy, IST Bounds & Branch Isolation (Task R10)", () => {
     expect(isoFilter.$lte.toISOString()).toBe(explicit);
   });
 
-  it("getCashBook excludes CHEQ_IN_TRANSIT, SYS-CASH-IN-TRANSIT, SYS-COUNTER-CASH", async () => {
+  it("getCashBook excludes CHEQ_IN_TRANSIT, SYS-CASH-IN-TRANSIT, SYS-COUNTER-CASH, SYS-COMPANY-CASH-TRANSIT", async () => {
     const accSpy = jest.spyOn(Account, "find").mockReturnValue({
       select: jest.fn().mockReturnValue({
         lean: jest.fn().mockResolvedValue([]),
@@ -39,7 +42,14 @@ describe("Reports Accuracy, IST Bounds & Branch Isolation (Task R10)", () => {
     expect(accSpy).toHaveBeenCalledWith(
       expect.objectContaining({
         accountCategory: "CASH",
-        accountCode: { $nin: ["CHEQ_IN_TRANSIT", "SYS-CASH-IN-TRANSIT", "SYS-COUNTER-CASH"] },
+        accountCode: {
+          $nin: [
+            "CHEQ_IN_TRANSIT",
+            "SYS-CASH-IN-TRANSIT",
+            "SYS-COUNTER-CASH",
+            "SYS-COMPANY-CASH-TRANSIT",
+          ],
+        },
       })
     );
   });
@@ -137,5 +147,68 @@ describe("Reports Accuracy, IST Bounds & Branch Isolation (Task R10)", () => {
 
     expect(aggSpy).toHaveBeenCalled();
     expect(bs.totalAssets).toBe(800);
+  });
+
+  it("getEmployeeLedger validates query schema, resolves employee personal ledger, and computes Dr/Cr totals", async () => {
+    const empId = new mongoose.Types.ObjectId();
+    const accId = new mongoose.Types.ObjectId();
+
+    const q = await employeeLedgerQuerySchema.validateAsync({
+      employeeId: empId.toString(),
+      startDate: "2026-12-01",
+      endDate: "2026-12-31",
+    });
+    expect(q.employeeId).toBe(empId.toString());
+
+    jest.spyOn(Employee, "findOne").mockReturnValue({
+      lean: jest.fn().mockResolvedValue({
+        _id: empId,
+        workspaceId,
+        companyId,
+        employeeCode: "EMP-2026-00001",
+        fullName: "Ramesh Helper",
+        openingBalance: 0,
+        openingBalanceType: "cr",
+        ledgerAccountId: null,
+      }),
+    });
+    jest
+      .spyOn(employeeLedgerService, "ensureEmployeeLedgerAccount")
+      .mockResolvedValue({ _id: accId, accountCode: "EMP-2026-00001" });
+    jest.spyOn(Ledger, "exists").mockResolvedValue(null);
+    jest.spyOn(Ledger, "aggregate").mockResolvedValue([
+      { _id: null, totalDebit: 5000, totalCredit: 12000 },
+    ]);
+    jest.spyOn(Ledger, "find").mockReturnValue({
+      populate: () => ({
+        populate: () => ({
+          sort: () => ({
+            skip: () => ({
+              limit: () => ({
+                lean: jest.fn().mockResolvedValue([
+                  { _id: "e1", voucherNumber: "SAL-02", debit: 0, credit: 12000, runningBalance: 7000 },
+                  { _id: "e2", voucherNumber: "SAL-01", debit: 5000, credit: 0, runningBalance: -5000 },
+                ]),
+              }),
+            }),
+          }),
+        }),
+      }),
+    });
+    jest.spyOn(Ledger, "countDocuments").mockResolvedValue(2);
+
+    const report = await reportsService.getEmployeeLedger(workspaceId, companyId, {
+      employeeId: empId.toString(),
+      startDate: "2026-12-01",
+      endDate: "2026-12-31",
+    });
+
+    expect(report.total).toBe(2);
+    expect(report.totals).toEqual({
+      debit: 5000,
+      credit: 12000,
+      closingBalance: 7000,
+      closingBalanceType: "CR",
+    });
   });
 });

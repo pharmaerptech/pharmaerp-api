@@ -10,9 +10,13 @@ import { getISTParts } from "../../../../../utils/istDate.js";
 const POPULATE_ACCOUNTS = [
   {
     path: "toBankAccountId",
-    select: "accountName accountNumber bankMasterId",
+    select: "accountName accountNumber ifscCode branchName accountType bankMasterId",
     populate: { path: "bankMasterId", select: "name code" },
   },
+];
+
+const POPULATE_COMPANY = [
+  { path: "companyId", select: "name legalName" },
 ];
 
 const POPULATE_BUSINESS_DAY = [
@@ -20,14 +24,16 @@ const POPULATE_BUSINESS_DAY = [
 ];
 
 const POPULATE_JOURNALS = [
-  { path: "preparationJournalVoucherId", select: "voucherNumber voucherDate status" },
-  { path: "depositJournalVoucherId", select: "voucherNumber voucherDate status" },
+  { path: "preparationJournalVoucherId", select: "voucherNumber voucherDate voucherType status" },
+  { path: "depositJournalVoucherId", select: "voucherNumber voucherDate voucherType status" },
+  { path: "withdrawals.journalVoucherId", select: "voucherNumber voucherDate voucherType status" },
 ];
 
 const POPULATE_USERS = [
   { path: "createdBy", select: "name email" },
   { path: "depositedBy", select: "name email" },
   { path: "cancelledBy", select: "name email" },
+  { path: "withdrawals.withdrawnBy", select: "name email" },
 ];
 
 const POPULATE_BRANCH = [
@@ -35,6 +41,7 @@ const POPULATE_BRANCH = [
 ];
 
 const buildPopulate = () => [
+  ...POPULATE_COMPANY,
   ...POPULATE_ACCOUNTS,
   ...POPULATE_BRANCH,
   ...POPULATE_BUSINESS_DAY,

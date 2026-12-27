@@ -28,6 +28,12 @@ export const DEFAULT_GROUPS = [
     groupName: "Current Liabilities",
     nature: "LIABILITY",
   },
+  {
+    groupCode: "EMPLOYEE_LEDGERS",
+    groupName: "Employee Ledgers",
+    nature: "LIABILITY",
+    parentGroupCode: "CURRENT_LIABILITIES",
+  },
   { groupCode: "EQUITY_GROUP", groupName: "Equity", nature: "EQUITY" },
   {
     groupCode: "OPERATING_REVENUE",

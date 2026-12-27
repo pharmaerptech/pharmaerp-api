@@ -21,8 +21,13 @@ const buildISTTxDateFilter = (startDate, endDate) => {
 };
 
 const POPULATE_FIELDS = [
+  { path: "companyId", select: "name legalName" },
   { path: "counterpartyAccountId", select: "accountName accountCode accountNature accountCategory" },
-  { path: "journalVoucherId", select: "voucherNumber voucherDate status" },
+  { path: "cashLedgerAccountId", select: "accountName accountCode accountNature accountCategory" },
+  { path: "journalVoucherId", select: "voucherNumber voucherDate voucherType status totalDebit totalCredit" },
+  { path: "dayClosingVoucherId", select: "voucherNumber voucherDate status" },
+  { path: "shiftId", select: "shiftNo shiftName status openedAt" },
+  { path: "businessDayId", select: "businessDayNo businessDate status" },
   { path: "createdBy", select: "name email" },
   { path: "postedBy", select: "name email" },
   { path: "cancelledBy", select: "name email" },
@@ -33,7 +38,11 @@ const attachInvoiceDetails = async (cashTransactions, companyId) => {
   if (!Array.isArray(cashTransactions) || cashTransactions.length === 0) return cashTransactions;
 
   const candidateInvNos = new Set();
+  const candidateInvIds = new Set();
   for (const ct of cashTransactions) {
+    if (ct.sourceType === "SALES_INVOICE" && ct.sourceId && mongoose.Types.ObjectId.isValid(ct.sourceId)) {
+      candidateInvIds.add(String(ct.sourceId));
+    }
     if (ct.referenceNumber) {
       candidateInvNos.add(ct.referenceNumber.trim());
     }
@@ -45,35 +54,49 @@ const attachInvoiceDetails = async (cashTransactions, companyId) => {
     }
   }
 
-  if (candidateInvNos.size === 0) return cashTransactions;
+  if (candidateInvNos.size === 0 && candidateInvIds.size === 0) return cashTransactions;
 
   try {
     const compObjId = mongoose.Types.ObjectId.isValid(companyId)
       ? new mongoose.Types.ObjectId(companyId)
       : companyId;
 
+    const invOrFilters = [];
+    if (candidateInvNos.size > 0) {
+      invOrFilters.push({ invoiceNo: { $in: Array.from(candidateInvNos) } });
+    }
+    if (candidateInvIds.size > 0) {
+      invOrFilters.push({
+        _id: { $in: Array.from(candidateInvIds).map((id) => new mongoose.Types.ObjectId(id)) },
+      });
+    }
+
     const invoices = await SalesInvoice.find({
       companyId: compObjId,
-      invoiceNo: { $in: Array.from(candidateInvNos) },
       isDeleted: false,
+      $or: invOrFilters,
     })
       .select("invoiceNo date grandTotal subtotal tax discount paymentMethod payments customerId shiftId status items createdByName createdByEmail createdAt")
-      .populate("customerId", "name mobile phone code")
+      .populate("customerId", "name mobile phone customerCode")
       .lean();
 
-    const invoiceMap = new Map();
+    const invoiceNoMap = new Map();
+    const invoiceIdMap = new Map();
     for (const inv of invoices) {
-      invoiceMap.set(inv.invoiceNo, inv);
+      invoiceNoMap.set(inv.invoiceNo, inv);
+      invoiceIdMap.set(String(inv._id), inv);
     }
 
     for (const ct of cashTransactions) {
       let matchedInv = null;
-      if (ct.referenceNumber && invoiceMap.has(ct.referenceNumber.trim())) {
-        matchedInv = invoiceMap.get(ct.referenceNumber.trim());
+      if (ct.sourceType === "SALES_INVOICE" && ct.sourceId && invoiceIdMap.has(String(ct.sourceId))) {
+        matchedInv = invoiceIdMap.get(String(ct.sourceId));
+      } else if (ct.referenceNumber && invoiceNoMap.has(ct.referenceNumber.trim())) {
+        matchedInv = invoiceNoMap.get(ct.referenceNumber.trim());
       } else if (ct.narration) {
         const match = ct.narration.match(/Invoice\s+([A-Za-z0-9\-_]+)/i);
-        if (match && match[1] && invoiceMap.has(match[1].trim())) {
-          matchedInv = invoiceMap.get(match[1].trim());
+        if (match && match[1] && invoiceNoMap.has(match[1].trim())) {
+          matchedInv = invoiceNoMap.get(match[1].trim());
         }
       }
 

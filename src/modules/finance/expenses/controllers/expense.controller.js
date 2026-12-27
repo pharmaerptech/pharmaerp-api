@@ -43,7 +43,9 @@ const getRequestContext = (req) => {
     canViewBankBalance:
       isBusinessLevel ||
       hasPerm(PERMISSIONS.BANK_ACCOUNT_VIEW) ||
-      hasPerm(PERMISSIONS.EXPENSE_CREATE),
+      hasPerm(PERMISSIONS.EXPENSE_CREATE) ||
+      hasPerm(PERMISSIONS.SALARY_CREATE) ||
+      hasPerm(PERMISSIONS.SALARY_VIEW),
   };
 };
 
@@ -118,22 +120,6 @@ export const deleteCategory = asyncHandler(async (req, res) => {
   return res
     .status(200)
     .json(new ApiResponse(200, "Expense category deleted successfully", result));
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// EXPENSE LEDGER (Authoritative General Ledger for Operating EXPENSE Accounts)
-// ─────────────────────────────────────────────────────────────────────────────
-export const getExpenseLedger = asyncHandler(async (req, res) => {
-  const ctx = getRequestContext(req);
-  const result = await expenseService.getExpenseLedger(
-    req.workspaceId,
-    req.companyId,
-    { ...req.query, branchId: ctx.branchId || undefined },
-    { branchId: ctx.branchId, isStoreLevel: ctx.isStoreLevel }
-  );
-  return res
-    .status(200)
-    .json(new ApiResponse(200, "Expense ledger fetched successfully", result));
 });
 
 // ─────────────────────────────────────────────────────────────────────────────

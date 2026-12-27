@@ -23,6 +23,16 @@ import BranchCash from "../../../finance/treasury/cash-management/branch-cash/mo
 import branchCashRepository from "../../../finance/treasury/cash-management/branch-cash/repositories/branchCash.repository.js";
 import cashTransactionRepository from "../../../finance/treasury/cash-management/cash-transactions/repositories/cashTransaction.repository.js";
 import BankAccount from "../../../finance/treasury/bank-management/bank-accounts/models/bankAccount.model.js";
+import CompanyCash from "../../../finance/treasury/cash-management/company-cash/models/companyCash.model.js";
+import companyCashRepository from "../../../finance/treasury/cash-management/company-cash/repositories/companyCash.repository.js";
+import companyCashTransactionRepository from "../../../finance/treasury/cash-management/company-cash/repositories/companyCashTransaction.repository.js";
+import {
+  COMPANY_CASH_LEDGER_ACTION,
+  COMPANY_CASH_SOURCE_TYPE,
+  COMPANY_CASH_TX_DIRECTION,
+  COMPANY_CASH_TX_STATUS,
+} from "../../../finance/treasury/cash-management/company-cash/constants/companyCash.constant.js";
+import { validateDenominationArray } from "../../../finance/treasury/cash-management/branch-cash/utils/denomination.util.js";
 import bankTransactionService from "../../../finance/treasury/bank-management/bank-transactions/services/bankTransaction.service.js";
 import interCompanyService from "../../../inter-company/services/interCompany.service.js";
 import inventoryAccountingService from "../../../finance/inventory-accounting/inventoryAccounting.service.js";
@@ -51,9 +61,102 @@ const resolveSupplierPaymentCashAccount = async (workspaceId, companyId, branchI
       workspaceId,
       companyId,
       accountCategory: "CASH",
-      accountCode: { $nin: ["SYS-COUNTER-CASH", "SYS-CASH-IN-TRANSIT"] },
+      accountCode: {
+        $nin: [
+          "SYS-COUNTER-CASH",
+          "SYS-CASH-IN-TRANSIT",
+          "SYS-COMPANY-CASH-TRANSIT",
+        ],
+      },
     }))
   );
+};
+
+const prepareAndDeductCompanyCashForPurchase = async ({
+  workspaceId,
+  companyId,
+  userId,
+  amount,
+  denominations = [],
+  sourceType,
+  sourceId = null,
+  referenceNumber = null,
+  narration = "",
+  journalVoucherId = null,
+  branchId = null,
+  paymentDate = null,
+  isBusinessLevel = true,
+  session = null,
+}) => {
+  if (!isBusinessLevel) {
+    throw new ApiError(403, "Only Business HQ users can pay suppliers using Company Cash.");
+  }
+
+  const companyCash = await CompanyCash.findOne({
+    workspaceId,
+    companyId,
+    isActive: true,
+  }).session(session);
+  if (!companyCash || !companyCash.ledgerAccountId) {
+    throw new ApiError(
+      400,
+      "Company Cash is not initialized for this company. Initialize Company Cash first."
+    );
+  }
+
+  const payAmt = roundCurrency(amount);
+  const { denominations: cleanDenoms } = validateDenominationArray(denominations, {
+    expectedAmount: payAmt,
+    requireNonEmpty: true,
+    label: "company cash denominations",
+  });
+
+  await companyCashRepository.subtractDenominations(companyId, cleanDenoms, userId, { session });
+
+  const cctNo = await companyCashTransactionRepository.getNextTransactionNumber(
+    companyId,
+    workspaceId,
+    { session }
+  );
+  const txDate = paymentDate ? new Date(paymentDate) : new Date();
+
+  const cct = await companyCashTransactionRepository.createTransaction(
+    {
+      workspaceId,
+      companyId,
+      transactionNumber: cctNo,
+      transactionDate: txDate,
+      direction: COMPANY_CASH_TX_DIRECTION.DEBIT,
+      sourceType,
+      sourceId,
+      branchId: branchId || null,
+      amount: payAmt,
+      denominations: cleanDenoms,
+      referenceNumber: referenceNumber || null,
+      narration: narration || "Supplier purchase payment from Company Cash",
+      counterpartyAccountId: null,
+      cashLedgerAccountId: companyCash.ledgerAccountId,
+      journalVoucherId,
+      status: COMPANY_CASH_TX_STATUS.POSTED,
+      createdBy: userId,
+    },
+    { session }
+  );
+
+  await companyCashRepository.pushCashLedgerEntry(
+    companyId,
+    {
+      action: COMPANY_CASH_LEDGER_ACTION.PURCHASE,
+      amount: payAmt,
+      note: narration || "Supplier purchase payment from Company Cash",
+      referenceNumber: cct.transactionNumber,
+      userId,
+      date: txDate,
+    },
+    { session }
+  );
+
+  return { companyCash, companyCashTransaction: cct, denominations: cleanDenoms };
 };
 
 const roundCurrency = (val) => Math.round((Number(val) || 0) * 100) / 100;
@@ -998,6 +1101,9 @@ const ingestPurchaseBill = async (billId, workspaceId, companyId, branchId, user
         const splits = bill.paymentSplits || {};
         if (bill.paymentMode === "SPLIT") {
           if (Number(splits.cash) > 0) paymentLegs.push({ mode: "CASH", amount: Number(splits.cash) });
+          if (Number(splits.companyCash) > 0) {
+            paymentLegs.push({ mode: "COMPANY_CASH", amount: Number(splits.companyCash) });
+          }
           if (Number(splits.upi) > 0) paymentLegs.push({ mode: "UPI", amount: Number(splits.upi) });
           if (Number(splits.bank) > 0) paymentLegs.push({ mode: "BANK", amount: Number(splits.bank) });
           const allocated = paymentLegs.reduce((sum, l) => sum + l.amount, 0) + Number(splits.creditNote || 0);
@@ -1023,7 +1129,85 @@ const ingestPurchaseBill = async (billId, workspaceId, companyId, branchId, user
         const modeUpper = String(leg.mode || "CASH").toUpperCase();
         let handledByTreasury = false;
 
-        if (modeUpper === "CASH") {
+        if (modeUpper === "COMPANY_CASH") {
+          const ccSession = await mongoose.startSession();
+          ccSession.startTransaction();
+          try {
+            const companyCash = await CompanyCash.findOne({
+              workspaceId,
+              companyId,
+              isActive: true,
+            }).session(ccSession);
+            if (!companyCash || !companyCash.ledgerAccountId) {
+              throw new ApiError(
+                400,
+                "Company Cash is not initialized for this company. Initialize Company Cash first."
+              );
+            }
+            const ccDenoms = normalizeCashDenominations(bill.cashDenominations);
+            const ccDenomsSum = sumCashDenominations(ccDenoms);
+            const effectiveDenoms =
+              ccDenoms.length > 0 && Math.abs(ccDenomsSum - leg.amount) < 0.01
+                ? ccDenoms
+                : branchCashRepository.decomposeCashAmount(leg.amount);
+
+            const cashJv = await journalVoucherService.createJournalVoucher(
+              workspaceId,
+              companyId,
+              userId,
+              {
+                lines: [
+                  {
+                    accountId: supplier.ledgerAccountId.toString(),
+                    debit: leg.amount,
+                    credit: 0,
+                    narration: `Company Cash payment for bill ${bill.purchaseBillNo}`,
+                  },
+                  {
+                    accountId: companyCash.ledgerAccountId.toString(),
+                    debit: 0,
+                    credit: leg.amount,
+                    narration: `Company Cash paid for bill ${bill.purchaseBillNo}`,
+                  },
+                ],
+                voucherDate: paymentVoucherDate,
+                voucherType: VOUCHER_TYPE.PAYMENT,
+                referenceNumber: bill.purchaseBillNo,
+                narration: `Company Cash payment for Purchase Bill ${bill.purchaseBillNo}`,
+                status: VOUCHER_STATUS.POSTED,
+              },
+              { session: ccSession }
+            );
+
+            await prepareAndDeductCompanyCashForPurchase({
+              workspaceId,
+              companyId,
+              userId,
+              amount: leg.amount,
+              denominations: effectiveDenoms,
+              sourceType: COMPANY_CASH_SOURCE_TYPE.PURCHASE_BILL,
+              sourceId: bill._id,
+              referenceNumber: bill.purchaseBillNo,
+              narration: `Company Cash paid for Purchase Bill ${bill.purchaseBillNo}`,
+              journalVoucherId: cashJv?._id || null,
+              branchId: effectiveBranchId || null,
+              paymentDate: paymentVoucherDate,
+              isBusinessLevel: true,
+              session: ccSession,
+            });
+
+            await ccSession.commitTransaction();
+            handledByTreasury = true;
+            treasurySettledAmount = roundCurrency(treasurySettledAmount + leg.amount);
+          } catch (ccErr) {
+            if (typeof ccSession.inTransaction === "function" ? ccSession.inTransaction() : true) {
+              await ccSession.abortTransaction();
+            }
+            throw ccErr;
+          } finally {
+            await ccSession.endSession();
+          }
+        } else if (modeUpper === "CASH") {
           try {
             // Strictly scope to the bill's branch (never silently deduct cash from an unrelated branch!)
             const branchCash = effectiveBranchId
@@ -1364,11 +1548,168 @@ const getPurchaseHistory = async (productId, workspaceId, companyId, query = {})
   );
 };
 
-const payPurchaseBill = async (billId, workspaceId, companyId, userId, payload) => {
-  const { amount, accountId, paymentDate, referenceNumber, narration } = payload;
+const payPurchaseBill = async (billId, workspaceId, companyId, userId, payload, ctx = {}) => {
+  const {
+    amount,
+    accountId,
+    bankAccountId,
+    paymentDate,
+    paymentMode,
+    paymentSource,
+    denominations = [],
+    referenceNumber,
+    narration,
+  } = payload;
   
   if (!amount || amount <= 0) {
     throw new ApiError(400, "Valid payment amount is required");
+  }
+
+  const isCompanyCash =
+    String(paymentSource || "").toUpperCase() === "COMPANY_CASH" ||
+    String(paymentMode || "").toUpperCase() === "COMPANY_CASH";
+
+  if (isCompanyCash) {
+    if (ctx?.isBusinessLevel === false) {
+      throw new ApiError(403, "Only Business HQ users can pay suppliers using Company Cash.");
+    }
+    const session = await mongoose.startSession();
+    session.startTransaction();
+    try {
+      const bill = await purchaseBillRepository.findPurchaseBillByIdAndWorkspace(
+        billId,
+        workspaceId,
+        companyId
+      );
+      if (!bill) throw new ApiError(404, "Purchase bill not found");
+      if (bill.status === "CANCELLED") {
+        throw new ApiError(400, "Cannot record payment against a cancelled purchase bill");
+      }
+
+      const payAmt = roundCurrency(Number(amount) || 0);
+      const currentDue = roundCurrency(
+        bill.amountDue !== undefined && bill.amountDue !== null
+          ? Number(bill.amountDue)
+          : Math.max(0, (Number(bill.grandTotal) || 0) - (Number(bill.amountPaid) || 0))
+      );
+      if (payAmt > currentDue + 0.01) {
+        throw new ApiError(
+          400,
+          `Payment amount (₹${payAmt.toFixed(2)}) exceeds remaining bill due (₹${currentDue.toFixed(2)})`
+        );
+      }
+
+      const supplier = await Supplier.findById(bill.supplierId).session(session);
+      if (!supplier || !supplier.ledgerAccountId) {
+        throw new ApiError(400, "Supplier ledger account is not configured properly");
+      }
+
+      const companyCash = await CompanyCash.findOne({
+        workspaceId,
+        companyId,
+        isActive: true,
+      }).session(session);
+      if (!companyCash || !companyCash.ledgerAccountId) {
+        throw new ApiError(
+          400,
+          "Company Cash is not initialized for this company. Initialize Company Cash first."
+        );
+      }
+
+      const newAmountPaid = roundCurrency((Number(bill.amountPaid) || 0) + payAmt);
+      const newAmountDue = Math.max(0, roundCurrency((Number(bill.grandTotal) || 0) - newAmountPaid));
+      const updateData = {
+        amountPaid: newAmountPaid,
+        amountDue: newAmountDue <= 0.01 ? 0 : newAmountDue,
+      };
+      if (newAmountDue <= 0.01) {
+        updateData.status = "PAID";
+      } else if (bill.status === "RECEIVED") {
+        updateData.status = "PARTIALLY_PAID";
+      }
+
+      const jvNarration = narration || `Payment made against Bill ${bill.purchaseBillNo} via Company Cash`;
+      const voucher = await journalVoucherService.createJournalVoucher(
+        workspaceId,
+        companyId,
+        userId,
+        {
+          lines: [
+            {
+              accountId: supplier.ledgerAccountId.toString(),
+              debit: payAmt,
+              credit: 0,
+              narration: jvNarration,
+            },
+            {
+              accountId: companyCash.ledgerAccountId.toString(),
+              debit: 0,
+              credit: payAmt,
+              narration: jvNarration,
+            },
+          ],
+          voucherDate: paymentDate ? new Date(paymentDate) : new Date(),
+          voucherType: VOUCHER_TYPE.PAYMENT,
+          referenceNumber: referenceNumber || bill.purchaseBillNo,
+          narration: jvNarration,
+          status: VOUCHER_STATUS.POSTED,
+        },
+        { session }
+      );
+
+      await prepareAndDeductCompanyCashForPurchase({
+        workspaceId,
+        companyId,
+        userId,
+        amount: payAmt,
+        denominations,
+        sourceType: COMPANY_CASH_SOURCE_TYPE.PURCHASE_PAYMENT,
+        sourceId: bill._id,
+        referenceNumber: referenceNumber || bill.purchaseBillNo,
+        narration: jvNarration,
+        journalVoucherId: voucher._id,
+        branchId: bill.branchId || null,
+        paymentDate,
+        isBusinessLevel: ctx?.isBusinessLevel !== false,
+        session,
+      });
+
+      const PurchaseBillModel = mongoose.models.PurchaseBill;
+      const updatedBill = await PurchaseBillModel.findOneAndUpdate(
+        { _id: billId, workspaceId, companyId },
+        { $set: updateData },
+        { returnDocument: "after", session }
+      );
+
+      await session.commitTransaction();
+
+      await syncInterCompanyCustomerLedgerOnPayment({
+        workspaceId,
+        buyerCompanyId: companyId,
+        userId,
+        supplier,
+        paidBills: [{ bill, amountAllocated: payAmt }],
+        paymentLegs: [
+          {
+            kind: "PAYMENT",
+            mode: "CASH",
+            amount: payAmt,
+            referenceNumber: referenceNumber || bill.purchaseBillNo,
+            narration: jvNarration,
+          },
+        ],
+        paymentDate,
+      });
+
+      return updatedBill;
+    } catch (error) {
+      if (typeof session.inTransaction === "function" ? session.inTransaction() : true) {
+        await session.abortTransaction();
+      }
+      throw error;
+    } finally {
+      await session.endSession();
+    }
   }
 
   const bill = await purchaseBillRepository.findPurchaseBillByIdAndWorkspace(
@@ -1405,9 +1746,21 @@ const payPurchaseBill = async (billId, workspaceId, companyId, userId, payload) 
     throw new ApiError(400, "Supplier ledger account is not configured properly");
   }
 
-  // Find the payment source account (Cash/Bank)
+  // Find the payment source account (explicit bankAccountId -> explicit accountId -> fallback Cash)
   let paymentAccount = null;
-  if (accountId) {
+  if (bankAccountId) {
+    const bankAcc = await BankAccount.findOne({
+      _id: bankAccountId,
+      workspaceId,
+      companyId,
+      isDeleted: false,
+      isActive: true,
+    });
+    if (!bankAcc?.ledgerAccountId) {
+      throw new ApiError(404, "Selected bank account was not found or inactive");
+    }
+    paymentAccount = await Account.findOne({ _id: bankAcc.ledgerAccountId, workspaceId, companyId });
+  } else if (accountId) {
     paymentAccount = await Account.findOne({ _id: accountId, workspaceId, companyId });
   } else {
     paymentAccount = await resolveSupplierPaymentCashAccount(workspaceId, companyId, bill.branchId || null);
@@ -2016,14 +2369,17 @@ const syncInterCompanyCustomerLedgerOnPayment = async ({
   }
 };
 
-const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => {
+const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload, ctx = {}) => {
   const {
     supplierId,
     totalAmount,
     allocations,
     accountId,
+    bankAccountId,
     paymentDate,
     paymentMode,
+    paymentSource,
+    denominations = [],
     referenceNumber,
     narration,
     creditNoteIds,
@@ -2035,6 +2391,163 @@ const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => 
 
   if (!allocations || !Array.isArray(allocations) || allocations.length === 0) {
     throw new ApiError(400, "Bill allocations are required for bulk payment");
+  }
+
+  const isCompanyCashBulk =
+    String(paymentSource || "").toUpperCase() === "COMPANY_CASH" ||
+    String(paymentMode || "").toUpperCase() === "COMPANY_CASH";
+
+  if (isCompanyCashBulk) {
+    if (ctx?.isBusinessLevel === false) {
+      throw new ApiError(403, "Only Business HQ users can pay suppliers using Company Cash.");
+    }
+    const session = await mongoose.startSession();
+    session.startTransaction();
+    try {
+      const supplier = await Supplier.findById(supplierId).session(session);
+      if (!supplier || !supplier.ledgerAccountId) {
+        throw new ApiError(400, "Supplier ledger account is not configured properly");
+      }
+
+      const companyCash = await CompanyCash.findOne({
+        workspaceId,
+        companyId,
+        isActive: true,
+      }).session(session);
+      if (!companyCash || !companyCash.ledgerAccountId) {
+        throw new ApiError(
+          400,
+          "Company Cash is not initialized for this company. Initialize Company Cash first."
+        );
+      }
+
+      const PurchaseBillModel = mongoose.models.PurchaseBill;
+      let actualTotalAllocated = 0;
+      const paidBills = [];
+      const allocatedBillNos = [];
+
+      for (const alloc of allocations) {
+        const amt = roundCurrency(Number(alloc.amountPaid) || 0);
+        if (amt <= 0) continue;
+        const bill = await PurchaseBillModel.findOne({
+          _id: alloc.billId,
+          workspaceId,
+          companyId,
+        }).session(session);
+        if (!bill || bill.status === "CANCELLED") continue;
+
+        actualTotalAllocated = roundCurrency(actualTotalAllocated + amt);
+        paidBills.push({ bill, amountAllocated: amt });
+        if (bill.purchaseBillNo) allocatedBillNos.push(bill.purchaseBillNo);
+
+        const newAmountPaid = roundCurrency((Number(bill.amountPaid) || 0) + amt);
+        const newAmountDue = Math.max(0, roundCurrency((Number(bill.grandTotal) || 0) - newAmountPaid));
+        const updateData = {
+          amountPaid: newAmountPaid,
+          amountDue: newAmountDue <= 0.01 ? 0 : newAmountDue,
+        };
+        if (newAmountDue <= 0.01) {
+          updateData.status = "PAID";
+        } else if (bill.status === "RECEIVED" || bill.status === "CONFIRMED") {
+          updateData.status = "PARTIALLY_PAID";
+        }
+        await PurchaseBillModel.updateOne(
+          { _id: bill._id, workspaceId, companyId },
+          { $set: updateData },
+          { session }
+        );
+      }
+
+      if (actualTotalAllocated <= 0) {
+        throw new ApiError(400, "No valid amounts allocated to bills");
+      }
+
+      const jvNarration =
+        narration ||
+        `Bulk Payment via Company Cash (${allocatedBillNos.length} bills${
+          allocatedBillNos.length ? `: ${allocatedBillNos.join(", ")}` : ""
+        })`;
+
+      const voucher = await journalVoucherService.createJournalVoucher(
+        workspaceId,
+        companyId,
+        userId,
+        {
+          lines: [
+            {
+              accountId: supplier.ledgerAccountId.toString(),
+              debit: actualTotalAllocated,
+              credit: 0,
+              narration: jvNarration,
+            },
+            {
+              accountId: companyCash.ledgerAccountId.toString(),
+              debit: 0,
+              credit: actualTotalAllocated,
+              narration: jvNarration,
+            },
+          ],
+          voucherDate: paymentDate ? new Date(paymentDate) : new Date(),
+          voucherType: VOUCHER_TYPE.PAYMENT,
+          referenceNumber: referenceNumber || `BULK-CCASH-${Date.now()}`,
+          narration: jvNarration,
+          status: VOUCHER_STATUS.POSTED,
+        },
+        { session }
+      );
+
+      await prepareAndDeductCompanyCashForPurchase({
+        workspaceId,
+        companyId,
+        userId,
+        amount: actualTotalAllocated,
+        denominations,
+        sourceType: COMPANY_CASH_SOURCE_TYPE.PURCHASE_PAYMENT,
+        sourceId: paidBills[0]?.bill?._id || null,
+        referenceNumber: referenceNumber || voucher.voucherNumber,
+        narration: jvNarration,
+        journalVoucherId: voucher._id,
+        branchId: payload.branchId || null,
+        paymentDate,
+        isBusinessLevel: ctx?.isBusinessLevel !== false,
+        session,
+      });
+
+      await session.commitTransaction();
+
+      await syncInterCompanyCustomerLedgerOnPayment({
+        workspaceId,
+        buyerCompanyId: companyId,
+        userId,
+        supplier,
+        paidBills,
+        paymentLegs: [
+          {
+            kind: "PAYMENT",
+            mode: "CASH",
+            amount: actualTotalAllocated,
+            referenceNumber: referenceNumber || voucher.voucherNumber,
+            narration: jvNarration,
+          },
+        ],
+        redeemedCreditNotes: [],
+        paymentDate,
+      });
+
+      return {
+        success: true,
+        totalAllocated: actualTotalAllocated,
+        billsPaid: paidBills.length,
+        voucherNumber: voucher.voucherNumber,
+      };
+    } catch (error) {
+      if (typeof session.inTransaction === "function" ? session.inTransaction() : true) {
+        await session.abortTransaction();
+      }
+      throw error;
+    } finally {
+      await session.endSession();
+    }
   }
 
   const supplier = await Supplier.findById(supplierId);
@@ -2054,7 +2567,26 @@ const bulkPayPurchaseBills = async (workspaceId, companyId, userId, payload) => 
   const hasCreditNotes = Array.isArray(creditNoteIds) && creditNoteIds.length > 0;
   const isCreditNoteMode = paymentMode === "CREDIT_NOTE" || hasCreditNotes;
 
-  const getAccountForMode = (mode) => resolveCompanyPaymentAccount(workspaceId, companyId, mode, payload.branchId || null);
+  const getAccountForMode = async (mode) => {
+    if (
+      bankAccountId &&
+      (String(mode || "").toUpperCase() === "BANK" ||
+        String(mode || "").toUpperCase() === "UPI" ||
+        String(mode || "").toUpperCase() === "CHEQUE")
+    ) {
+      const bankAcc = await BankAccount.findOne({
+        _id: bankAccountId,
+        workspaceId,
+        companyId,
+        isDeleted: false,
+        isActive: true,
+      });
+      if (bankAcc?.ledgerAccountId) {
+        return Account.findOne({ _id: bankAcc.ledgerAccountId, workspaceId, companyId });
+      }
+    }
+    return resolveCompanyPaymentAccount(workspaceId, companyId, mode, payload.branchId || null);
+  };
 
   let paymentAccount = null;
   if (!isCreditNoteMode || hasCreditNotes) {

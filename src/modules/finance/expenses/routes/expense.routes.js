@@ -13,7 +13,6 @@ import {
   createCategory,
   updateCategory,
   deleteCategory,
-  getExpenseLedger,
   listExpenses,
   createExpense,
   getExpenseById,
@@ -36,7 +35,6 @@ import {
   payExpenseSchema,
   cancelExpenseSchema,
   listExpensesQuerySchema,
-  expenseLedgerQuerySchema,
 } from "../validations/expense.validation.js";
 
 const router = Router();
@@ -58,6 +56,8 @@ router.get(
     PERMISSIONS.EXPENSE_VIEW,
     PERMISSIONS.EXPENSE_CREATE,
     PERMISSIONS.EXPENSE_UPDATE,
+    PERMISSIONS.SALARY_VIEW,
+    PERMISSIONS.SALARY_CREATE,
   ]),
   getPaymentSources
 );
@@ -94,15 +94,6 @@ router.delete(
   permissionMiddleware(PERMISSIONS.EXPENSE_DELETE),
   validate(categoryIdParamSchema, "params"),
   deleteCategory
-);
-
-// Expense Ledger view (operating EXPENSE accounts only — excludes COGS/PURCHASE)
-router.get(
-  "/ledger",
-  requireWorkAccess({ minLevel: "store" }),
-  permissionMiddleware(PERMISSIONS.EXPENSE_VIEW),
-  validate(expenseLedgerQuerySchema, "query"),
-  getExpenseLedger
 );
 
 // List & create expenses (Store + Business)

@@ -49,6 +49,19 @@ export const supplierLedgerQuerySchema = Joi.object({
   companyId: objectId.optional(),
 }).unknown(true);
 
+// ── Employee Ledger ────────────────────────────────────────────
+export const employeeLedgerQuerySchema = Joi.object({
+  employeeId: objectId.optional(),
+  accountId: objectId.optional(),
+  branchId: objectId.optional(),
+  startDate: Joi.date().iso().optional(),
+  endDate: Joi.date().iso().optional(),
+  page: Joi.number().integer().min(1).default(1).optional(),
+  limit: Joi.number().integer().min(1).max(200).default(50).optional(),
+  all: Joi.boolean().default(false).optional(),
+  companyId: objectId.optional(),
+}).unknown(true);
+
 // ── Cash Book ──────────────────────────────────────────────────
 export const cashBookQuerySchema = Joi.object({
   accountId: objectId.optional(),

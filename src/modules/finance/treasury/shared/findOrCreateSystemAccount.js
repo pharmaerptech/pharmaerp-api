@@ -270,4 +270,28 @@ export const getSalesReturnsAccount = async (
   );
 };
 
+/**
+ * Finds or creates the Company Cash In Transit suspense Account (Asset / Transit).
+ * Holds cash dispatched from a Branch Frozen Reserve until confirmed into Company Cash.
+ */
+export const getCompanyCashInTransitAccount = async (
+  workspaceId,
+  companyId,
+  userId,
+  session = null,
+) => {
+  return findOrCreateSystemAccount(
+    workspaceId,
+    companyId,
+    userId,
+    "SYS-COMPANY-CASH-TRANSIT",
+    "Company Cash In Transit",
+    "ASSET",
+    "CASH",
+    "SYS-TRANSIT-ASSETS",
+    "Transit Assets",
+    session,
+  );
+};
+
 export default findOrCreateSystemAccount;

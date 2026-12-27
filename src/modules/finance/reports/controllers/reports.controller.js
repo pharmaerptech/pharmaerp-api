@@ -50,6 +50,18 @@ export const getSupplierLedger = asyncHandler(async (req, res) => {
     .json(new ApiResponse(200, "Supplier ledger fetched successfully", result));
 });
 
+// ── Employee Ledger ────────────────────────────────────────────
+export const getEmployeeLedger = asyncHandler(async (req, res) => {
+  const result = await reportsService.getEmployeeLedger(
+    req.workspaceId,
+    req.companyId,
+    req.query
+  );
+  return res
+    .status(200)
+    .json(new ApiResponse(200, "Employee ledger fetched successfully", result));
+});
+
 // ── Cash Book ──────────────────────────────────────────────────
 export const getCashBook = asyncHandler(async (req, res) => {
   const result = await reportsService.getCashBook(

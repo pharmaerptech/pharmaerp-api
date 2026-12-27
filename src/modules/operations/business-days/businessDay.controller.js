@@ -21,6 +21,7 @@ import {
 } from "./businessDay.service.js";
 import { getISTDayBounds, getTodayISTString } from "../../../utils/istDate.js";
 import { getSessionISTDate, isBusinessDayForTodayIST } from "../shared/sessionGuard.js";
+import { fetchShiftOperationalCashBuckets } from "../shared/shiftCashSummary.helper.js";
 
 // ── Shared helpers (reused from shift summary logic) ─────────────────────────
 
@@ -190,15 +191,51 @@ const calculateShiftSummary = async (shift) => {
     Number(shift.totalFundWithdrawals) ||
     0;
 
+  const buckets =
+    shift.status === "closed"
+      ? {
+          cashExpenseTotal: Number(shift.cashExpenseTotal) || 0,
+          cashExpenseCount: Number(shift.cashExpenseCount) || 0,
+          cashPurchaseTotal: Number(shift.cashPurchaseTotal) || 0,
+          cashPurchaseCount: Number(shift.cashPurchaseCount) || 0,
+          otherCashInTotal: Number(shift.otherCashInTotal) || 0,
+          otherCashOutTotal: Number(shift.otherCashOutTotal) || 0,
+        }
+      : await fetchShiftOperationalCashBuckets(shift, { endTime: new Date() }).catch(() => ({
+          cashExpenseTotal: 0,
+          cashExpenseCount: 0,
+          cashPurchaseTotal: 0,
+          cashPurchaseCount: 0,
+          otherCashInTotal: 0,
+          otherCashOutTotal: 0,
+        }));
+
   const expectedClosingCashAmount =
     shift.expectedClosingCashAmount !== undefined && shift.status === "closed"
       ? shift.expectedClosingCashAmount
-      : (shift.openingFloatAmount || 0) + cashNet - shiftWithdrawals + shiftDeposits;
+      : Math.round(
+          ((shift.openingFloatAmount || 0) +
+            cashNet -
+            shiftWithdrawals +
+            shiftDeposits -
+            buckets.cashExpenseTotal -
+            buckets.cashPurchaseTotal +
+            buckets.otherCashInTotal -
+            buckets.otherCashOutTotal) *
+            100,
+        ) / 100;
 
   return {
     ...shift.toObject(),
+    shiftId: shift._id,
     totalFundDeposits: shiftDeposits,
     totalFundWithdrawals: shiftWithdrawals,
+    cashExpenseTotal: buckets.cashExpenseTotal,
+    cashExpenseCount: buckets.cashExpenseCount,
+    cashPurchaseTotal: buckets.cashPurchaseTotal,
+    cashPurchaseCount: buckets.cashPurchaseCount,
+    otherCashInTotal: buckets.otherCashInTotal,
+    otherCashOutTotal: buckets.otherCashOutTotal,
     invoiceCount,
     cashInvoiceCount,
     paymentQrCount,
@@ -643,6 +680,38 @@ export const getBusinessDaySummary = asyncHandler(async (req, res, next) => {
   const totalFundDeposits =
     ftData.totalDeposits || businessDay.totalFundDeposits || 0;
 
+  const aggCashExpenseTotal = shiftSummaries.reduce(
+    (s, x) => s + (Number(x.cashExpenseTotal) || 0),
+    0,
+  );
+  const aggCashExpenseCount = shiftSummaries.reduce(
+    (s, x) => s + (Number(x.cashExpenseCount) || 0),
+    0,
+  );
+  const aggCashPurchaseTotal = shiftSummaries.reduce(
+    (s, x) => s + (Number(x.cashPurchaseTotal) || 0),
+    0,
+  );
+  const aggCashPurchaseCount = shiftSummaries.reduce(
+    (s, x) => s + (Number(x.cashPurchaseCount) || 0),
+    0,
+  );
+  const aggOtherCashInTotal = shiftSummaries.reduce(
+    (s, x) => s + (Number(x.otherCashInTotal) || 0),
+    0,
+  );
+  const aggOtherCashOutTotal = shiftSummaries.reduce(
+    (s, x) => s + (Number(x.otherCashOutTotal) || 0),
+    0,
+  );
+
+  const cashExpenseTotal = Number(businessDay.cashExpenseTotal || aggCashExpenseTotal || 0);
+  const cashExpenseCount = Number(businessDay.cashExpenseCount || aggCashExpenseCount || 0);
+  const cashPurchaseTotal = Number(businessDay.cashPurchaseTotal || aggCashPurchaseTotal || 0);
+  const cashPurchaseCount = Number(businessDay.cashPurchaseCount || aggCashPurchaseCount || 0);
+  const otherCashInTotal = Number(businessDay.otherCashInTotal || aggOtherCashInTotal || 0);
+  const otherCashOutTotal = Number(businessDay.otherCashOutTotal || aggOtherCashOutTotal || 0);
+
   let openingFloatAmount = businessDay.openingFloatAmount || 0;
   let expectedClosingCashAmount = businessDay.expectedClosingCashAmount || 0;
   let openingDenominations = businessDay.openingDenominations || [];
@@ -651,7 +720,17 @@ export const getBusinessDaySummary = asyncHandler(async (req, res, next) => {
     openingFloatAmount = shiftSummaries[0].openingFloatAmount || 0;
     openingDenominations = shiftSummaries[0].openingDenominations || [];
     expectedClosingCashAmount =
-      openingFloatAmount + totalCashNet + totalFundDeposits - totalFundWithdrawals;
+      Math.round(
+        (openingFloatAmount +
+          totalCashNet +
+          totalFundDeposits -
+          totalFundWithdrawals -
+          cashExpenseTotal -
+          cashPurchaseTotal +
+          otherCashInTotal -
+          otherCashOutTotal) *
+          100,
+      ) / 100;
   }
 
   const branchDoc = businessDay.branchId;
@@ -688,6 +767,12 @@ export const getBusinessDaySummary = asyncHandler(async (req, res, next) => {
     bankSlips,
     totalBankSlipsAmount,
     bankSlipsCount: bankSlips.length,
+    cashExpenseTotal,
+    cashExpenseCount,
+    cashPurchaseTotal,
+    cashPurchaseCount,
+    otherCashInTotal,
+    otherCashOutTotal,
   };
 
   res.status(200).json({ success: true, data: summary });

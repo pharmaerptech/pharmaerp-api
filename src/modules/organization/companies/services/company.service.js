@@ -6,6 +6,7 @@ import branchRepository from "../../branches/repositories/branch.repository.js";
 import workspaceRepository from "../../workspaces/repositories/workspace.repository.js";
 import memberAccessRepository from "../../../core/access-control/repositories/memberAccess.repository.js";
 import coaSeederService from "../../../finance/chart-of-accounts/services/coaSeeder.service.js";
+import companyCashService from "../../../finance/treasury/cash-management/company-cash/services/companyCash.service.js";
 import customerService from "../../../parties/customers/services/customer.service.js";
 import financialPeriodService from "../../../finance/financial-periods/services/financialPeriod.service.js";
 import { PERIOD_TYPE, PERIOD_STATUS } from "../../../finance/financial-periods/constants/financialPeriod.constant.js";
@@ -208,6 +209,12 @@ const createCompany = async (workspaceId, userId, payload) => {
 
     // Seed default Chart of Accounts groups and accounts for the new company
     await coaSeederService.seedCompanyChartOfAccounts(workspaceId, company._id, userId, { session });
+
+    // Initialize single-pool Company Cash (₹0) for the new company
+    await companyCashService.initializeCompanyCash(workspaceId, company._id, userId, {
+      session,
+      companyName: company.name,
+    });
 
     // Automatically create default Walk-in Customer for the new company
     await customerService.findOrCreateWalkInCustomer(workspaceId, company._id, userId, { session });

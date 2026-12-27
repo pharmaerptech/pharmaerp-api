@@ -8,10 +8,10 @@
 
 All client frontends live in separate frontend repositories/folders, while `pharmaerp-api` acts as a **single backend server** split internally into **two clear layers**:
 
-1. **Core Domain Layer (`src/modules/`)** — *Shared Brain & Single Source of Truth*
+1. **Core Domain Layer (`src/modules/`)** — _Shared Brain & Single Source of Truth_
    - Owns all core Mongoose schemas, repositories, atomic stock/ledger transactions, FEFO batch allocation, GST math, and invoicing rules.
    - Keeps existing ERP routes working unchanged for `pharmaerp-web` (`/api/v1/*`).
-2. **App Channel / BFF Layer (`src/apps/`)** — *One Isolated Gateway & Auth Stack Per Frontend App*
+2. **App Channel / BFF Layer (`src/apps/`)** — _One Isolated Gateway & Auth Stack Per Frontend App_
    - Each app (`ecom`, `supplier`, `salesman`, `delivery`) owns its **own auth stack** (different user models, login flows, JWT secrets/scopes, and auth middlewares) and its **own app-facing routes, controllers, validations, and DTOs**.
    - **Never** duplicates core domain models or stock/accounting logic—always delegates core business operations to `src/modules/*/services/`.
 
@@ -58,6 +58,7 @@ src/apps/<app>/<feature>/
 ```
 
 > **Note on `models/` and `repositories/` inside `src/apps/`**:
+>
 > - For **`auth/`** and **app-only features** (`ecom/cart`, `salesman/visits`, `delivery/trips`), `models/` and `repositories/` **are included** inside the app feature folder.
 > - For **shared-domain views/actions** (`ecom/catalog`, `ecom/orders`, `supplier/purchase-orders`, `salesman/orders`), there is **no duplicate model**—`services/` calls `src/modules/*/services/` directly and formats the output through `dtos/`.
 
@@ -65,22 +66,23 @@ src/apps/<app>/<feature>/
 
 ## 3. Shared vs. App-Specific Ownership Matrix
 
-| Layer / File Type | Separate per App? | Where It Lives | Rule & Reasoning |
-| :--- | :---: | :--- | :--- |
-| **App Auth Stack (`auth/`)** | **Yes (Full Stack)** | `src/apps/<app>/auth/` + `src/middlewares/<app>Auth.middleware.js` | Each app has its own user type and login flow (`models`, `repositories`, `services`, `controllers`, `routes`, `validations`, `constants`), just like `platform/auth` is separate from `core/auth`. |
-| **Routes & Joi Validations** | **Yes** | `src/apps/<app>/<feature>/routes/` & `validations/` | Each frontend has different payloads, URLs, and validation rules. |
-| **Controllers** | **Yes** | `src/apps/<app>/<feature>/controllers/` | Reads app-specific auth context (`req.customerId`, `req.supplierPartyId`, `req.salesmanId`, `req.riderId`) and returns app responses. |
-| **Response DTOs / Mappers** | **Yes** | `src/apps/<app>/<feature>/dtos/` | Strictly whitelists safe fields per app (e.g., E-Com strips `purchaseRate`, `margin`, `vendorDetails`, internal remarks). |
-| **App Feature Folders** | **Yes** | `src/apps/<app>/<feature>/` | Each app organizes its own API features (e.g., `ecom/catalog`, `ecom/checkout`, `delivery/trips`) mounted under `/api/v1/<app>/*`. |
-| **Core Business Services** | **No (Shared)** | `src/modules/<domain>/services/` | FEFO batch picking, stock reservation/deduction, GST math, invoice creation, and ledger posting live **once**. Must accept plain JS objects (not `req`/`res`). |
-| **App Services & Repositories** | **Yes (Thin / App-Scoped)** | `src/apps/<app>/<feature>/services/` & `repositories/` | App `services/` orchestrates app-owned models (`Cart`, `VisitLog`, `DeliveryTrip`, app users) and calls shared `src/modules/*/services/`. |
-| **Core Domain Models** | **No (Shared)** | `src/modules/<domain>/models/` | `Product`, `Batch`, `Invoice`, `Order`, `Party`, `PurchaseOrder`, `Ledger` are **never duplicated**. |
-| **App-Only Models** | **Yes** | `src/apps/<app>/<feature>/models/` | App users (`EcomCustomer`, `SupplierUser`, `SalesmanAuth`/profile, `DeliveryRider`) and app-only state (`Cart`, `VisitLog`, `DeliveryTrip`). |
+| Layer / File Type               |      Separate per App?      | Where It Lives                                                     | Rule & Reasoning                                                                                                                                                                                   |
+| :------------------------------ | :-------------------------: | :----------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **App Auth Stack (`auth/`)**    |    **Yes (Full Stack)**     | `src/apps/<app>/auth/` + `src/middlewares/<app>Auth.middleware.js` | Each app has its own user type and login flow (`models`, `repositories`, `services`, `controllers`, `routes`, `validations`, `constants`), just like `platform/auth` is separate from `core/auth`. |
+| **Routes & Joi Validations**    |           **Yes**           | `src/apps/<app>/<feature>/routes/` & `validations/`                | Each frontend has different payloads, URLs, and validation rules.                                                                                                                                  |
+| **Controllers**                 |           **Yes**           | `src/apps/<app>/<feature>/controllers/`                            | Reads app-specific auth context (`req.customerId`, `req.supplierPartyId`, `req.salesmanId`, `req.riderId`) and returns app responses.                                                              |
+| **Response DTOs / Mappers**     |           **Yes**           | `src/apps/<app>/<feature>/dtos/`                                   | Strictly whitelists safe fields per app (e.g., E-Com strips `purchaseRate`, `margin`, `vendorDetails`, internal remarks).                                                                          |
+| **App Feature Folders**         |           **Yes**           | `src/apps/<app>/<feature>/`                                        | Each app organizes its own API features (e.g., `ecom/catalog`, `ecom/checkout`, `delivery/trips`) mounted under `/api/v1/<app>/*`.                                                                 |
+| **Core Business Services**      |       **No (Shared)**       | `src/modules/<domain>/services/`                                   | FEFO batch picking, stock reservation/deduction, GST math, invoice creation, and ledger posting live **once**. Must accept plain JS objects (not `req`/`res`).                                     |
+| **App Services & Repositories** | **Yes (Thin / App-Scoped)** | `src/apps/<app>/<feature>/services/` & `repositories/`             | App `services/` orchestrates app-owned models (`Cart`, `VisitLog`, `DeliveryTrip`, app users) and calls shared `src/modules/*/services/`.                                                          |
+| **Core Domain Models**          |       **No (Shared)**       | `src/modules/<domain>/models/`                                     | `Product`, `Batch`, `Invoice`, `Order`, `Party`, `PurchaseOrder`, `Ledger` are **never duplicated**.                                                                                               |
+| **App-Only Models**             |           **Yes**           | `src/apps/<app>/<feature>/models/`                                 | App users (`EcomCustomer`, `SupplierUser`, `SalesmanAuth`/profile, `DeliveryRider`) and app-only state (`Cart`, `VisitLog`, `DeliveryTrip`).                                                       |
 
 ### Quick Decision Rule for Any New File
-1. **Is it an app user/login flow or an app-only collection?** *(E-Com customer login, supplier login, rider login, shopping cart, salesman GPS visit log, delivery trip)*
+
+1. **Is it an app user/login flow or an app-only collection?** _(E-Com customer login, supplier login, rider login, shopping cart, salesman GPS visit log, delivery trip)_
    - Put the **full stack (`constants`, `controllers`, `models`, `repositories`, `routes`, `services`, `validations`, `dtos`)** inside `src/apps/<app>/<feature>/`.
-2. **Does more than 1 app share this core data or business rule?** *(Products, stock, batches, orders, invoices, payments, parties, ledgers)*
+2. **Does more than 1 app share this core data or business rule?** _(Products, stock, batches, orders, invoices, payments, parties, ledgers)_
    - Keep the **Model, Repository, and Core Service** in `src/modules/<domain>/`.
    - Put **Route + Validation + Controller + Thin Service + DTO** in `src/apps/<app>/<feature>/`.
 
@@ -213,16 +215,17 @@ pharmaerp-api/src/
 
 Because each frontend has a completely different kind of user and login UX, **every app owns its own `auth/` module** rather than forcing all 5 apps into one `User` schema:
 
-| Frontend App | Auth Folder | Identity Model | Login Flow Example | Base URL Prefix | Auth Middleware | Mandatory JWT Claim (`appScope` / `aud`) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **ERP Web** (`pharmaerp-web`) | `src/modules/core/auth/` | `User` (staff/owner) | Email/password + workspace/branch context | `/api/v1/*` | `authMiddleware` | `"erp"` |
-| **Platform Admin** | `src/modules/platform/auth/` | `PlatformUser` | Admin email/password + platform role | `/api/v1/platform/*` | `platformAuthMiddleware` | `"platform"` |
-| **E-Commerce** | `src/apps/ecom/auth/` | `EcomCustomer` | Mobile OTP / email-password / guest-to-user merge | `/api/v1/ecom/*` | `ecomAuthMiddleware` | `"ecom"` |
-| **Supplier Portal** | `src/apps/supplier/auth/` | `SupplierUser` | Invite link / GSTIN + password, linked to `partyId` | `/api/v1/supplier/*` | `supplierAuthMiddleware` | `"supplier"` |
-| **Salesman App** | `src/apps/salesman/auth/` | `SalesmanUser` (or linked `User` + device) | Staff/mobile login + device bind + beat assignment | `/api/v1/salesman/*` | `salesmanAuthMiddleware` | `"salesman"` |
-| **Delivery App** | `src/apps/delivery/auth/` | `DeliveryRider` | Phone OTP / rider ID + duty status toggle | `/api/v1/delivery/*` | `deliveryAuthMiddleware` | `"delivery"` |
+| Frontend App                  | Auth Folder                  | Identity Model                             | Login Flow Example                                  | Base URL Prefix      | Auth Middleware          | Mandatory JWT Claim (`appScope` / `aud`) |
+| :---------------------------- | :--------------------------- | :----------------------------------------- | :-------------------------------------------------- | :------------------- | :----------------------- | :--------------------------------------- |
+| **ERP Web** (`pharmaerp-web`) | `src/modules/core/auth/`     | `User` (staff/owner)                       | Email/password + workspace/branch context           | `/api/v1/*`          | `authMiddleware`         | `"erp"`                                  |
+| **Platform Admin**            | `src/modules/platform/auth/` | `PlatformUser`                             | Admin email/password + platform role                | `/api/v1/platform/*` | `platformAuthMiddleware` | `"platform"`                             |
+| **E-Commerce**                | `src/apps/ecom/auth/`        | `EcomCustomer`                             | Mobile OTP / email-password / guest-to-user merge   | `/api/v1/ecom/*`     | `ecomAuthMiddleware`     | `"ecom"`                                 |
+| **Supplier Portal**           | `src/apps/supplier/auth/`    | `SupplierUser`                             | Invite link / GSTIN + password, linked to `partyId` | `/api/v1/supplier/*` | `supplierAuthMiddleware` | `"supplier"`                             |
+| **Salesman App**              | `src/apps/salesman/auth/`    | `SalesmanUser` (or linked `User` + device) | Staff/mobile login + device bind + beat assignment  | `/api/v1/salesman/*` | `salesmanAuthMiddleware` | `"salesman"`                             |
+| **Delivery App**              | `src/apps/delivery/auth/`    | `DeliveryRider`                            | Phone OTP / rider ID + duty status toggle           | `/api/v1/delivery/*` | `deliveryAuthMiddleware` | `"delivery"`                             |
 
 ### Non-Negotiable Security Rules
+
 1. **Strict `appScope` / `aud` + Secret Verification**:
    - Every app's JWT signer embeds an explicit `appScope` (or `aud`) claim (`"erp" | "platform" | "ecom" | "supplier" | "salesman" | "delivery"`) and preferably uses app-specific JWT secrets or `jwt.verify(..., { audience })`.
    - Every auth middleware (including `src/middlewares/auth.middleware.js` for ERP) must reject tokens from any other app scope with `401`/`403`. A customer, supplier, salesman, or delivery token must **never** work on ERP routes.
@@ -239,6 +242,7 @@ Because each frontend has a completely different kind of user and login UX, **ev
 ## 6. How All 5 Apps Share Core Flows (Concrete Examples)
 
 ### Example A: Placing an Order from 3 Different Frontends
+
 Whether an order comes from **ERP Counter**, **E-Commerce**, or **Salesman App**, it never duplicates `Invoice` or stock deduction logic:
 
 1. **ERP POS** (`src/modules/sales/invoices/controllers/invoice.controller.js`)
@@ -253,12 +257,14 @@ Whether an order comes from **ERP Counter**, **E-Commerce**, or **Salesman App**
    - Calls the same `modules/sales` order service (`channel: "SALESMAN"`, `salesmanId: req.salesmanId`), checking party credit limit in `modules/parties`.
 
 ### Example B: End-to-End Fulfillment & Delivery Loop
+
 1. **E-Com / Salesman** places order → Stock is reserved in `modules/operations` and visible in **ERP Web**.
 2. **ERP Store** packs the order (FEFO batch confirmation) and assigns a rider → creates/assigns a `DeliveryTrip` for `apps/delivery`.
 3. **Delivery App** (`/api/v1/delivery/trips`, `/pod`, `/cod`) marks pickup, verifies customer OTP/photo POD, and records COD collected.
 4. **Core Finance & Operations** (`modules/operations` + `modules/finance`) finalizes invoice delivery status and posts COD cash liability for branch cash handoff.
 
 ### Example C: Supplier Portal Loop
+
 1. **ERP** raises a Purchase Order in `modules/operations`.
 2. **Supplier Portal** (`/api/v1/supplier/purchase-orders`) views only POs matching `req.supplierPartyId`, confirms quantities, and uploads invoice/ASN (`/api/v1/supplier/invoices`).
 3. **Core Operations** creates a **draft Purchase / GRN entry** for ERP staff to verify and receive into stock—the supplier never directly mutates live inventory.
@@ -267,14 +273,16 @@ Whether an order comes from **ERP Counter**, **E-Commerce**, or **Salesman App**
 
 ## 7. Dependency & Import Boundaries
 
-| Folder | Allowed to Import | Forbidden to Import |
-| :--- | :--- | :--- |
-| **`src/apps/<app>/`** | `src/modules/*/services/`, `src/shared/`, `src/middlewares/`, `src/constants/`, `src/utils/` | Other apps (`apps/ecom` ↛ `apps/delivery`), or raw `modules/*/models/` inside controllers |
-| **`src/modules/<domain>/`** | Other `src/modules/*/services/`, `src/shared/`, `src/utils/` | Anything inside `src/apps/*` |
-| **`src/shared/`** | `src/config/`, `src/constants/`, `src/utils/` | Anything inside `src/apps/*` |
+| Folder                      | Allowed to Import                                                                            | Forbidden to Import                                                                       |
+| :-------------------------- | :------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------- |
+| **`src/apps/<app>/`**       | `src/modules/*/services/`, `src/shared/`, `src/middlewares/`, `src/constants/`, `src/utils/` | Other apps (`apps/ecom` ↛ `apps/delivery`), or raw `modules/*/models/` inside controllers |
+| **`src/modules/<domain>/`** | Other `src/modules/*/services/`, `src/shared/`, `src/utils/`                                 | Anything inside `src/apps/*`                                                              |
+| **`src/shared/`**           | `src/config/`, `src/constants/`, `src/utils/`                                                | Anything inside `src/apps/*`                                                              |
 
 ### Core Service Refactoring Rule
+
 Whenever an app in `src/apps/` needs logic that currently exists inside an ERP controller or service tied to `req`/`res`:
+
 - Extract the pure business logic into `src/modules/<domain>/services/` taking plain JS arguments (e.g., `{ companyId, facilityId, items, channel }`).
 - Have **both** the ERP controller and the `src/apps/<app>/` controller call that same service method.
 
@@ -296,6 +304,7 @@ router.use(`${API_PREFIX}/delivery`, deliveryRoutes);
 ```
 
 ### Independent Scaling Without Splitting the Repo
+
 Because every app channel is isolated under `src/apps/<app>/`, you run **one server** today, and if E-Commerce traffic spikes 100× later, you can run a separate Node deployment with an environment toggle (e.g., `ENABLED_APPS=ecom` vs `ENABLED_APPS=erp,supplier,salesman,delivery`) connected to the same MongoDB database—with zero code duplication.
 
 ---

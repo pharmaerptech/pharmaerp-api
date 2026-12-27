@@ -663,7 +663,12 @@ export const getBranchDashboardData = async ({ workspaceId, companyId, branchId 
     transferOrders,
   ] = await Promise.all([
     branchObjectId ? Shift.findOne({ branchId: branchObjectId, status: { $regex: /^open$/i } }).populate("openedBy", "fullName firstName lastName").lean() : null,
-    branchObjectId ? BranchCashBalance.findOne({ branchId: branchObjectId }).lean() : null,
+    branchObjectId
+      ? BranchCashBalance.findOne({
+          branchId: branchObjectId,
+          ...(compObjectId ? { companyId: compObjectId } : {}),
+        }).lean()
+      : null,
     SalesInvoice.aggregate([
       { $match: todayInvoiceFilter },
       {
@@ -1885,6 +1890,70 @@ const getCompanyDashboardData = async ({
         : t.status,
   }));
 
+  let companyCashBalance = 0;
+  let totalBranchRunningCash = 0;
+  let totalBranchFrozenCash = 0;
+  let cashInTransitTotal = 0;
+  try {
+    const CompanyCashBalModel = mongoose.models.CompanyCashBalance;
+    if (CompanyCashBalModel) {
+      const ccBal = await CompanyCashBalModel.findOne({
+        workspaceId: wsObjectId,
+        companyId: compObjectId,
+      })
+        .select("totalBalance")
+        .lean();
+      companyCashBalance = Number(ccBal?.totalBalance || 0);
+    }
+    const brBals = await BranchCashBalance.find({
+      workspaceId: wsObjectId,
+      companyId: compObjectId,
+    })
+      .select("runningTotal frozenTotal")
+      .lean();
+    for (const b of brBals) {
+      totalBranchRunningCash += Number(b.runningTotal || 0);
+      totalBranchFrozenCash += Number(b.frozenTotal || 0);
+    }
+    const BdsModel = mongoose.models.BankDepositSlip;
+    const CcsModel = mongoose.models.CompanyCashTransferSlip;
+    if (BdsModel) {
+      const bds = await BdsModel.find({
+        workspaceId: wsObjectId,
+        companyId: compObjectId,
+        status: "PREPARED",
+        isDeleted: false,
+      })
+        .select("amount withdrawals")
+        .lean();
+      for (const s of bds) {
+        const wSum = (s.withdrawals || []).reduce((acc, w) => acc + (Number(w.amount) || 0), 0);
+        cashInTransitTotal += Math.max(0, (Number(s.amount) || 0) - wSum);
+      }
+    }
+    if (CcsModel) {
+      const ccs = await CcsModel.find({
+        workspaceId: wsObjectId,
+        companyId: compObjectId,
+        status: "PREPARED",
+        isDeleted: false,
+      })
+        .select("amount")
+        .lean();
+      for (const s of ccs) cashInTransitTotal += Number(s.amount) || 0;
+    }
+  } catch (cashAggErr) {
+    console.warn("[Dashboard] Company cash KPI aggregation skipped:", cashAggErr?.message);
+  }
+  const grandTotalCash =
+    Math.round(
+      (companyCashBalance +
+        totalBranchRunningCash +
+        totalBranchFrozenCash +
+        cashInTransitTotal) *
+        100
+    ) / 100;
+
   return {
     companyInfo: {
       companyId: String(companyDoc?._id || compObjectId),
@@ -1910,6 +1979,11 @@ const getCompanyDashboardData = async ({
       outstandingPayablesGrowth: 0,
       bankBalance: totalBankBalance,
       bankBalanceGrowth: 0,
+      companyCashBalance: Math.round(companyCashBalance * 100) / 100,
+      totalBranchRunningCash: Math.round(totalBranchRunningCash * 100) / 100,
+      totalBranchFrozenCash: Math.round(totalBranchFrozenCash * 100) / 100,
+      cashInTransitTotal: Math.round(cashInTransitTotal * 100) / 100,
+      grandTotalCash,
     },
     salesVsPurchasesTrend: {
       timeframe: "Last 6 Months",

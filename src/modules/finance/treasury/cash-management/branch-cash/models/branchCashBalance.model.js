@@ -96,12 +96,22 @@ const branchCashBalanceSchema = new mongoose.Schema(
     // of frozen-cash movements for a given date.
     frozenLedger: [
       {
-        // "freeze"          = running → frozen at shift close
-        // "withdrawal"      = frozen → external cash out
-        // "deposit_to_slip" = frozen → bank deposit slip
+        // "freeze"                     = running → frozen at shift close
+        // "withdrawal"                 = frozen → external cash out
+        // "deposit_to_slip"            = frozen → bank deposit slip
+        // "company_transfer_out"       = frozen → branch-to-company cash slip
+        // "company_transfer_rejected"  = rejected company cash slip returned to frozen
+        // "company_transfer_cancelled" = cancelled company cash slip returned to frozen
         action: {
           type: String,
-          enum: ["freeze", "withdrawal", "deposit_to_slip"],
+          enum: [
+            "freeze",
+            "withdrawal",
+            "deposit_to_slip",
+            "company_transfer_out",
+            "company_transfer_rejected",
+            "company_transfer_cancelled",
+          ],
           required: true,
         },
         amount: { type: Number, required: true },

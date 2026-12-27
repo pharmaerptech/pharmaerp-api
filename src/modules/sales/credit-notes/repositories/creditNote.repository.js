@@ -119,13 +119,21 @@ const findCreditNoteById = async (idOrNo, companyId, workspaceId, session = null
   };
 
   const queryBuilder = CreditNote.findOne(query)
-    .populate("customerId", "name mobile phone customerCode gstNumber billingAddress advanceBalance creditNoteBalance")
+    .populate("companyId", "name legalName gstNumber")
+    .populate("customerId", "name mobile phone customerCode customerType gstNumber billingAddress advanceBalance creditNoteBalance")
     .populate("supplierId", "businessName name contactPerson mobile phone gstNumber address")
     .populate("branchId", "name branchCode branchInitials")
+    .populate("financialPeriodId", "name periodCode startDate endDate status")
+    .populate("businessDayId", "businessDayNo businessDate status")
     .populate("shiftId", "shiftNo shiftNumber status openedAt")
     .populate("sourceReturnId", "returnNo invoiceNo grandTotal date debitNoteNo")
     .populate("originalInvoiceId", "invoiceNo grandTotal date billingMode")
+    .populate("journalVoucherId", "voucherNumber voucherDate voucherType status totalDebit totalCredit")
     .populate("redemptions.invoiceId", "invoiceNo grandTotal date")
+    .populate("redemptions.shiftId", "shiftNo shiftName")
+    .populate("redemptions.createdBy", "name email")
+    .populate("approvedBy", "name email")
+    .populate("cancelledBy", "name email")
     .populate("createdBy", "name email");
 
   if (session) {

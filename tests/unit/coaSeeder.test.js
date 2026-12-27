@@ -90,6 +90,13 @@ describe("Chart of Accounts Seeder", () => {
           parentGroupId: "mock-group-id-SUNDRY_DEBTORS",
           isSystemGroup: true,
         }),
+        expect.objectContaining({
+          groupCode: "EMPLOYEE_LEDGERS",
+          groupName: "Employee Ledgers",
+          nature: "LIABILITY",
+          parentGroupId: "mock-group-id-CURRENT_LIABILITIES",
+          isSystemGroup: true,
+        }),
       ]),
       { session: null }
     );

@@ -15,6 +15,7 @@ import transferOrderModule from "../modules/transfer-order/transferOrder.module.
 import operationsModule from "../modules/operations/operations.module.js";
 import dashboardModule from "../modules/dashboard/dashboard.module.js";
 import doctorModule from "../modules/doctor/doctor.module.js";
+import employeeModule from "../modules/employees/employee.module.js";
 import pharmacyReportsModule from "../modules/reports/pharmacyReports.module.js";
 import interCompanyModule from "../modules/inter-company/interCompany.module.js";
 import supplierAppRoutes from "../apps/supplier/supplier.routes.js";
@@ -34,6 +35,7 @@ router.use(API_PREFIX + catalogModule.path, catalogModule.router);
 router.use(API_PREFIX + partiesModule.path, partiesModule.router);
 
 router.use(API_PREFIX + doctorModule.path, doctorModule.router);
+router.use(API_PREFIX + employeeModule.path, employeeModule.router);
 
 router.use(API_PREFIX + financeModule.path, financeModule.router);
 

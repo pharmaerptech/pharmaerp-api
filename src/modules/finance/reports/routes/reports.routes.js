@@ -12,6 +12,7 @@ import {
   getGeneralLedger,
   getCustomerLedger,
   getSupplierLedger,
+  getEmployeeLedger,
   getCashBook,
   getBankBook,
   getProfitLoss,
@@ -24,6 +25,7 @@ import {
   generalLedgerQuerySchema,
   customerLedgerQuerySchema,
   supplierLedgerQuerySchema,
+  employeeLedgerQuerySchema,
   cashBookQuerySchema,
   bankBookQuerySchema,
   profitLossQuerySchema,
@@ -70,6 +72,13 @@ router.get(
   "/supplier-ledger",
   validate(supplierLedgerQuerySchema, "query"),
   getSupplierLedger
+);
+
+// ── Employee Ledger ────────────────────────────────────────────
+router.get(
+  "/employee-ledger",
+  validate(employeeLedgerQuerySchema, "query"),
+  getEmployeeLedger
 );
 
 // ── Cash Book ──────────────────────────────────────────────────

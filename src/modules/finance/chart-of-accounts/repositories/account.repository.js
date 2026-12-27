@@ -35,6 +35,8 @@ const findAccountByIdCompanyAndWorkspace = async (
   })
     .session(options.session || null)
     .populate("accountGroupId", "groupName groupCode nature")
+    .populate("companyId", "name code")
+    .populate("createdBy", "name email")
     .select(options.select || "");
 };
 
@@ -180,6 +182,8 @@ const getAccounts = async (
   if (options.all === true) {
     const accounts = await Account.find(query)
       .populate("accountGroupId", "groupName groupCode nature")
+      .populate("companyId", "name code")
+      .populate("createdBy", "name email")
       .sort(sort)
       .select(options.select || "");
     return { accounts, total: accounts.length };
@@ -192,6 +196,8 @@ const getAccounts = async (
   const [accounts, total] = await Promise.all([
     Account.find(query)
       .populate("accountGroupId", "groupName groupCode nature")
+      .populate("companyId", "name code")
+      .populate("createdBy", "name email")
       .sort(sort)
       .skip(skip)
       .limit(limit)

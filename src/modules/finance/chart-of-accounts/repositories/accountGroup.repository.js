@@ -32,7 +32,9 @@ const findGroupByIdCompanyAndWorkspace = async (
     workspaceId,
     isDeleted: false,
   })
-    .populate("parentGroupId", "groupName groupCode")
+    .populate("parentGroupId", "groupName groupCode nature")
+    .populate("companyId", "name code")
+    .populate("createdBy", "name email")
     .select(options.select || "");
 };
 
@@ -111,7 +113,9 @@ const getGroups = async (workspaceId, companyId, filters = {}, options = {}) => 
 
   if (options.all === true) {
     const groups = await AccountGroup.find(query)
-      .populate("parentGroupId", "groupName groupCode")
+      .populate("parentGroupId", "groupName groupCode nature")
+      .populate("companyId", "name code")
+      .populate("createdBy", "name email")
       .sort(sort)
       .select(options.select || "");
     return { groups, total: groups.length };
@@ -123,7 +127,9 @@ const getGroups = async (workspaceId, companyId, filters = {}, options = {}) => 
 
   const [groups, total] = await Promise.all([
     AccountGroup.find(query)
-      .populate("parentGroupId", "groupName groupCode")
+      .populate("parentGroupId", "groupName groupCode nature")
+      .populate("companyId", "name code")
+      .populate("createdBy", "name email")
       .sort(sort)
       .skip(skip)
       .limit(limit)
